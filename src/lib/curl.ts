@@ -125,9 +125,13 @@ function parseFormField(key: string, raw: string): KV {
   }
   let v = raw;
   let contentType = "";
-  if (v.startsWith('"') && /"\s*;\s*type=[\w.+*/-]+\s*$/.test(v)) {
-    contentType = typeOf(v);
-    v = v.replace(/\s*;\s*type=[\w.+*/-]+\s*$/, "");
+  // Modificador `;type=…` al final: con valor entre comillas ("…";type=x) y también sin ellas (…;type=x), como acepta curl.
+  if (!v.startsWith('"') || /"\s*;\s*type=[\w.+*/-]+\s*$/.test(v)) {
+    const t = typeOf(v);
+    if (t) {
+      contentType = t;
+      v = v.replace(/\s*;\s*type=[\w.+*/-]+\s*$/, "");
+    }
   }
   if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) v = v.slice(1, -1).replace(/\\(["\\])/g, "$1");
   return { key, value: v, enabled: true, kind: "text", contentType };
