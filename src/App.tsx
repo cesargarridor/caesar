@@ -1569,7 +1569,7 @@ export default function App() {
           settings={req.settings}
           onSettings={(settings) => patch({ settings })}
           method={req.method}
-          methods={[...BASE_METHODS, ...extraMethods]}
+          methods={[...BASE_METHODS, ...extraMethods.filter((m) => !BASE_METHODS.includes(m))]}
           onMore={() => { setSettingsSection("edit"); setShowSettings(true); }}
           url={fullUrl}
           sending={sending}

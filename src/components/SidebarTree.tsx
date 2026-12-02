@@ -15,6 +15,7 @@ export const METHOD_COLORS: Record<string, string> = {
   DELETE: "text-[var(--t-m-del)]",
   HEAD: "text-[var(--t-m-get)]",
   OPTIONS: "text-[var(--t-m-put)]",
+  QUERY: "text-[var(--t-m-get)]",
   WS: "text-[var(--t-m-ws)]",
   GQL: "text-[var(--t-m-gql)]",
 };
