@@ -2,7 +2,8 @@ import { useRef, useState } from "react";
 import { FileSpreadsheet, Play, Square, X } from "lucide-react";
 import { executeRequest, runnerPickCsv, type CsvData } from "../api";
 import type { KV, TreeNode } from "../types";
-import { buildExecuteArgs, requestFromNode, resolveInherit } from "../lib/request";
+import { buildExecuteArgs, requestFromNode, resolveInherit, varMap } from "../lib/request";
+import { applyVarChanges } from "../lib/vars";
 import { SIGNED_TYPES, signRequest } from "../lib/authSign";
 import { runScript } from "../lib/script";
 import { t } from "../lib/i18n";
@@ -61,12 +62,14 @@ export default function RunnerDialog({ folder, path, collections, baseVars, onCl
     let n = 0;
     outer: for (let r = 0; r < csv.rows.length; r++) {
       // Las columnas del CSV van al final: pisan a cualquier variable con el mismo nombre. Lo que crea un script sigue vivo en esa fila.
-      const rowVars: KV[] = csv.headers.map((h, j) => ({ key: h, value: csv.rows[r][j] ?? "", enabled: true }));
+      let rowVars: KV[] = csv.headers.map((h, j) => ({ key: h, value: csv.rows[r][j] ?? "", enabled: true }));
+      /** Variables que un script borró en esta fila: dejan de verse aunque vengan del perfil, la colección o las globales. */
+      const removed = new Set<string>();
       for (const it of items) {
         if (stop.current) break outer;
         const req = requestFromNode(it.node);
         const auth = resolveInherit(req.auth, collections, it.path);
-        const vars = [...baseVars, ...rowVars];
+        const vars = [...baseVars.filter((v) => !removed.has(v.key.trim())), ...rowVars];
         const row: Row = { n: ++n, label: String(csv.rows[r][0] ?? r + 1), request: it.name, status: null, ms: 0, size: 0, ok: false, note: "" };
         try {
           const base = buildExecuteArgs({ ...req, auth }, vars);
@@ -77,11 +80,12 @@ export default function RunnerDialog({ folder, path, collections, baseVars, onCl
           row.size = res.sizeBytes;
           row.ok = res.status < 400;
           if (req.tests?.trim()) {
-            const working = new Map(vars.filter((v) => v.enabled && v.key).map((v) => [v.key, v.value]));
+            const working = varMap(vars);
             const sc = runScript(req.tests, { body: res.body, status: res.status, statusText: res.statusText, timeMs: res.timeMs, headers: res.headers, vars: working });
-            for (const s of sc.sets) {
-              const i = rowVars.findIndex((v) => v.key === s.key);
-              if (i >= 0) rowVars[i] = { ...rowVars[i], value: s.value }; else rowVars.push({ key: s.key, value: s.value, enabled: true });
+            rowVars = applyVarChanges(rowVars, sc.changes);
+            for (const c of sc.changes) {
+              if (c.unset) removed.add(c.key.trim());
+              else removed.delete(c.key.trim());
             }
             const failed = sc.tests.filter((x) => !x.ok).length;
             if (sc.tests.length) row.note = `${sc.tests.length - failed}/${sc.tests.length} tests`;

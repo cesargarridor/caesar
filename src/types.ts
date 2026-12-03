@@ -133,6 +133,8 @@ export type RequestNode = Extract<TreeNode, { type: "request" }>;
 export interface ImportedCollection {
   root: TreeNode;
   variables: KV[];
+  /** Entornos con nombre que trae el archivo (subentornos de Insomnia): se importan como perfiles. */
+  profiles?: { name: string; vars: KV[] }[];
 }
 
 export interface ResponseData {

@@ -73,7 +73,7 @@ export default function WebSocketPanel({ id, req, patch, onKind, auth, vars, pro
   const toggle = () => (busy ? disconnectWs(id) : connect());
   const send = () => {
     setSendErr(null);
-    sendDraft(id, req).catch((e) => setSendErr(t(String((e as Error)?.message ?? e))));
+    sendDraft(id, req, vars).catch((e) => setSendErr(t(String((e as Error)?.message ?? e))));
   };
   const ping = () => pingWs(id).catch((e) => setSendErr(String((e as Error)?.message ?? e)));
 

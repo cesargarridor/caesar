@@ -140,7 +140,16 @@ export function filterVarIdx(rows: KV[], q: string): number[] {
 }
 
 export type VarScope = "global" | "collection" | "profile";
-export interface ResolvedVar { key: string; value: string; secret: boolean; scope: VarScope; /** Ámbitos que define esta clave y quedan pisados. */ shadowed: VarScope[] }
+export interface ResolvedVar {
+  key: string;
+  value: string;
+  /** Valor final al enviar, con las {{x}} que contenga ya sustituidas. */
+  final: string;
+  secret: boolean;
+  scope: VarScope;
+  /** Ámbitos que define esta clave y quedan pisados. */
+  shadowed: VarScope[];
+}
 
 /** Variables efectivas (precedencia: perfil > colección > globales) con su ámbito de origen. Solo las activadas. */
 export function resolveVars(globals: KV[], coll: KV[], prof: KV[]): ResolvedVar[] {
@@ -148,10 +157,136 @@ export function resolveVars(globals: KV[], coll: KV[], prof: KV[]): ResolvedVar[
   const map = new Map<string, ResolvedVar>();
   for (const [scope, list] of order) {
     for (const v of list) {
-      if (!v.key || !v.enabled) continue;
-      const prev = map.get(v.key);
-      map.set(v.key, { key: v.key, value: v.value, secret: !!v.secret, scope, shadowed: prev ? [...prev.shadowed, prev.scope] : [] });
+      const key = normKey(v.key);
+      if (!key || !v.enabled) continue;
+      const prev = map.get(key);
+      // Dentro de un mismo ámbito, la última repetida gana (igual que al enviar), sin contarse como «pisada».
+      const shadowed = prev ? (prev.scope === scope ? prev.shadowed : [...prev.shadowed, prev.scope]) : [];
+      map.set(key, { key, value: v.value, final: v.value, secret: !!v.secret, scope, shadowed });
     }
   }
+  const values = varMap([...globals, ...coll, ...prof]);
+  for (const r of map.values()) r.final = substitute(r.value, values);
   return [...map.values()].sort((a, b) => a.key.localeCompare(b.key));
+}
+
+// ───── sustitución de {{variables}} ─────
+const VAR_TOKEN = /\{\{\s*([^{}]+?)\s*\}\}/g;
+/** Profundidad máxima al resolver variables que usan otras ({{baseUrl}} = "{{host}}/api"). Corta ciclos. */
+const MAX_DEPTH = 10;
+
+/** Nombre efectivo de una variable: sin espacios alrededor; se tolera escribirlo como «{{host}}» (se usa «host»). */
+export const normKey = (key: string | undefined) => (key ?? "").trim().replace(/^\{\{\s*([^{}]*?)\s*\}\}$/, "$1");
+
+/** Mapa clave → valor de las variables activadas. Las que van después pisan a las anteriores (globales < colección < perfil). */
+export function varMap(vars: KV[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const v of vars) {
+    const k = normKey(v.key);
+    if (v.enabled && k) map.set(k, v.value);
+  }
+  return map;
+}
+
+const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+const uuid = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${hex(8)}-${hex(4)}-4${hex(3)}-${"89ab"[Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`;
+
+/** Variables dinámicas de Postman: se generan al enviar si nadie define una variable con ese nombre. */
+export const DYNAMIC_VARS: Record<string, () => string> = {
+  $guid: uuid,
+  $randomUUID: uuid,
+  $timestamp: () => String(Math.floor(Date.now() / 1000)),
+  $isoTimestamp: () => new Date().toISOString(),
+  $randomInt: () => String(Math.floor(Math.random() * 1001)),
+  $randomBoolean: () => String(Math.random() < 0.5),
+};
+
+function expand(s: string, map: Map<string, string>, stack: string[]): string {
+  if (!s.includes("{{")) return s;
+  return s.replace(VAR_TOKEN, (m, k: string) => {
+    const v = map.get(k) ?? (Object.prototype.hasOwnProperty.call(DYNAMIC_VARS, k) ? DYNAMIC_VARS[k]() : undefined);
+    if (v === undefined || stack.includes(k) || stack.length >= MAX_DEPTH) return m;
+    return expand(v, map, [...stack, k]);
+  });
+}
+
+/**
+ * Reemplaza {{variable}} usando las variables definidas; las desconocidas se dejan tal cual.
+ * Si el valor de una variable contiene otras {{x}}, también se resuelven (p. ej. una de la colección que usa una del perfil).
+ */
+export function substitute(s: string, vars: KV[] | Map<string, string>): string {
+  if (!s || !s.includes("{{")) return s;
+  return expand(s, vars instanceof Map ? vars : varMap(vars), []);
+}
+
+/** Claves que tienen otros perfiles y este no (en orden de aparición, sin repetir). Útil para que todos los perfiles definan lo mismo. */
+export function missingProfileKeys(profile: VarProfile, all: VarProfile[]): string[] {
+  const own = new Set(profile.vars.map((v) => v.key.trim()).filter(Boolean));
+  const out: string[] = [];
+  for (const p of all) {
+    if (p.id === profile.id) continue;
+    for (const v of p.vars) {
+      const k = v.key.trim();
+      if (k && !own.has(k) && !out.includes(k)) out.push(k);
+    }
+  }
+  return out;
+}
+
+/** A qué ámbito escribe un script: `pm.environment` → perfil, `pm.globals` → globales, `pm.collectionVariables` → colección, `pm.variables`/antiguas → donde ya exista. */
+export type ScriptScope = "auto" | "environment" | "globals" | "collection";
+export interface ScriptVarChange { key: string; value?: string; scope?: ScriptScope; unset?: boolean }
+export interface VarLayers { globals: KV[]; coll: KV[] | null; prof: KV[] | null }
+type Layer = keyof VarLayers;
+
+/**
+ * Reparte lo que escribió un script entre las tres capas (decide con las variables que había al enviar):
+ * - `environment`: perfil activo (si no hay, colección; si no, globales).
+ * - `collection`: colección abierta (si no hay, globales).
+ * - `globals`: globales.
+ * - `auto` (pm.variables): la capa más alta que ya la define (perfil > colección > globales); si no existe, globales.
+ * Un borrado en `auto` quita la variable de la capa más alta que la tenga.
+ */
+export function routeScriptVars(layers: VarLayers, changes: ScriptVarChange[]): Record<Layer, ScriptVarChange[]> {
+  const out: Record<Layer, ScriptVarChange[]> = { globals: [], coll: [], prof: [] };
+  const has = (l: KV[] | null, k: string) => !!l?.some((v) => v.key.trim() === k);
+  for (const c of changes) {
+    const k = c.key.trim();
+    if (!k) continue;
+    const scope = c.scope ?? "auto";
+    let l: Layer;
+    if (scope === "globals") l = "globals";
+    else if (scope === "collection") l = layers.coll ? "coll" : "globals";
+    else if (scope === "environment") l = layers.prof ? "prof" : layers.coll ? "coll" : "globals";
+    else l = has(layers.prof, k) ? "prof" : has(layers.coll, k) ? "coll" : "globals";
+    out[l].push({ ...c, key: k });
+  }
+  return out;
+}
+
+/** Aplica escrituras y borrados (en orden) a una lista. Al escribir, la variable queda activada. Sin cambios devuelve la misma lista. */
+export function applyVarChanges(list: KV[], changes: ScriptVarChange[]): KV[] {
+  if (!changes.length) return list;
+  let next = list;
+  for (const c of changes) {
+    const same = (v: KV) => v.key.trim() === c.key;
+    if (c.unset) next = next.filter((v) => !same(v));
+    else if (next.some(same)) next = next.map((v) => (same(v) ? { ...v, value: c.value ?? "", enabled: true } : v));
+    else next = [...next, { key: c.key, value: c.value ?? "", enabled: true }];
+  }
+  return next;
+}
+
+/** Perfil → entorno de Postman (v2.1), para exportarlo e importarlo en Postman, Caesar u otras herramientas. */
+export function profileToPostmanEnv(p: VarProfile): string {
+  const doc = {
+    id: p.id,
+    name: p.name,
+    values: p.vars
+      .filter((v) => v.key.trim())
+      .map((v) => ({ key: v.key.trim(), value: v.value, type: v.secret ? "secret" : "default", enabled: v.enabled })),
+    _postman_variable_scope: "environment",
+  };
+  return JSON.stringify(doc, null, 2);
 }

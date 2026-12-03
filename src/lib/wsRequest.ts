@@ -1,6 +1,6 @@
 // Une una petición WebSocket de la UI (url, params, headers, auth, variables) con la sesión en memoria.
 import type { AuthData, KV, RequestState } from "../types";
-import { buildExecuteArgs } from "./request";
+import { buildExecuteArgs, substitute } from "./request";
 import { isWsUrl, normWsConfig, normalizeWsUrl } from "./ws";
 import { SIGNED_TYPES } from "./authSign";
 import { connectWs, sendWs } from "./wsStore";
@@ -26,8 +26,9 @@ export function startWs(id: string, req: RequestState, auth: AuthData, vars: KV[
   return null;
 }
 
-/** Envía el mensaje del compositor. */
-export const sendDraft = (id: string, req: RequestState) => {
+/** Envía el mensaje del compositor. En texto y JSON se sustituyen las {{variables}} (perfil > colección > globales). */
+export const sendDraft = (id: string, req: RequestState, vars: KV[] = []) => {
   const c = normWsConfig(req.ws);
-  return sendWs(id, c.draftFormat, c.draft);
+  const text = c.draftFormat === "text" || c.draftFormat === "json";
+  return sendWs(id, c.draftFormat, text ? substitute(c.draft, vars) : c.draft);
 };

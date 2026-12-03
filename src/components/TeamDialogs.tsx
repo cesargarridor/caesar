@@ -188,7 +188,7 @@ export function ShareWorkspaceDialog({
       <label className="mt-4 flex cursor-pointer items-start gap-2 text-sm text-silver">
         <input type="checkbox" checked={vars} onChange={(e) => setVars(e.target.checked)} className="mt-1 accent-[var(--t-accent)]" />
         <span>
-          {t("Compartir también las variables del espacio")}
+          {t("Compartir también las variables del espacio")} <span className="text-slate">({t("globales y perfiles")})</span>
           <span className="block text-xs text-slate">{t("Pueden contener claves o tokens. Si no lo marcas, cada persona conserva las suyas.")}</span>
         </span>
       </label>

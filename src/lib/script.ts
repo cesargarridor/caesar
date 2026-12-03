@@ -4,6 +4,8 @@
  * Sin red, sin DOM, sin acceso a globals del navegador: solo la API pm. que se le inyecta.
  */
 
+import type { ScriptScope, ScriptVarChange } from "./vars.ts";
+
 // ───────────────────────────── Tipos públicos ─────────────────────────────
 
 export interface ScriptContext {
@@ -18,8 +20,10 @@ export interface ScriptContext {
 
 export interface ScriptResult {
   /** Variables creadas/modificadas (última escritura por clave). */
-  sets: { key: string; value: string }[];
+  sets: { key: string; value: string; scope?: ScriptScope }[];
   unsets: string[];
+  /** Todas las escrituras y borrados en orden, con el ámbito pedido (pm.environment, pm.globals…). */
+  changes: ScriptVarChange[];
   logs: string[];
   tests: { name: string; ok: boolean; error?: string }[];
   errors: string[];
@@ -573,7 +577,7 @@ const MAX_STR = 1_000_000;
 const MAX_DEPTH = 200;
 
 export function runScript(source: string, ctx: ScriptContext): ScriptResult {
-  const res: ScriptResult = { sets: [], unsets: [], logs: [], tests: [], errors: [] };
+  const res: ScriptResult = { sets: [], unsets: [], changes: [], logs: [], tests: [], errors: [] };
   if (!source.trim()) return res;
 
   let steps = 0;
@@ -582,7 +586,7 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
   const toVarString = (v: V): string =>
     typeof v === "string" ? v : v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
 
-  const setVar = (k: V, v: V) => {
+  const setVar = (k: V, v: V, scope: ScriptScope = "auto") => {
     const key = String(k);
     if (v === undefined) {
       res.errors.push(`No se guardó la variable '${key}': el valor es undefined (¿existe ese campo en la respuesta?).`);
@@ -590,24 +594,27 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
     }
     const value = toVarString(v);
     ctx.vars.set(key, value);
+    res.changes.push({ key, value, scope });
+    res.unsets = res.unsets.filter((u) => u !== key);
     const i = res.sets.findIndex((s) => s.key === key);
-    if (i >= 0) res.sets[i].value = value;
-    else res.sets.push({ key, value });
+    if (i >= 0) res.sets[i] = { key, value, scope };
+    else res.sets.push({ key, value, scope });
   };
-  const unsetVar = (k: V) => {
+  const unsetVar = (k: V, scope: ScriptScope = "auto") => {
     const key = String(k);
     ctx.vars.delete(key);
+    res.changes.push({ key, scope, unset: true });
     res.sets = res.sets.filter((s) => s.key !== key);
     if (!res.unsets.includes(key)) res.unsets.push(key);
   };
 
   const nat = (fn: (a: V[]) => V) => new Native(fn);
-  const varApi = () =>
+  const varApi = (scope: ScriptScope = "auto") =>
     new Host({
-      set: nat(([k, v]) => { setVar(k, v); return undefined; }),
+      set: nat(([k, v]) => { setVar(k, v, scope); return undefined; }),
       get: nat(([k]) => ctx.vars.get(String(k))),
       has: nat(([k]) => ctx.vars.has(String(k))),
-      unset: nat(([k]) => { unsetVar(k); return undefined; }),
+      unset: nat(([k]) => { unsetVar(k, scope); return undefined; }),
       clear: nat(() => undefined),
     });
 
@@ -705,9 +712,9 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
 
   const pm = new Host({
     response: responseHost,
-    environment: varApi(),
-    globals: varApi(),
-    collectionVariables: varApi(),
+    environment: varApi("environment"),
+    globals: varApi("globals"),
+    collectionVariables: varApi("collection"),
     variables: varApi(),
     expect: nat(([v]) => makeExpect(v)),
     test: nat(([name, fn]) => {
@@ -723,15 +730,15 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
     info: new Host({ eventName: "test" }),
   });
 
-  const legacy = (kind: "set" | "get" | "clear") =>
-    nat(([k, v]) => (kind === "set" ? (setVar(k, v), undefined) : kind === "get" ? ctx.vars.get(String(k)) : (unsetVar(k), undefined)));
+  const legacy = (kind: "set" | "get" | "clear", scope: ScriptScope) =>
+    nat(([k, v]) => (kind === "set" ? (setVar(k, v, scope), undefined) : kind === "get" ? ctx.vars.get(String(k)) : (unsetVar(k, scope), undefined)));
   const postman = new Host({
-    setGlobalVariable: legacy("set"),
-    setEnvironmentVariable: legacy("set"),
-    getGlobalVariable: legacy("get"),
-    getEnvironmentVariable: legacy("get"),
-    clearGlobalVariable: legacy("clear"),
-    clearEnvironmentVariable: legacy("clear"),
+    setGlobalVariable: legacy("set", "globals"),
+    setEnvironmentVariable: legacy("set", "environment"),
+    getGlobalVariable: legacy("get", "globals"),
+    getEnvironmentVariable: legacy("get", "environment"),
+    clearGlobalVariable: legacy("clear", "globals"),
+    clearEnvironmentVariable: legacy("clear", "environment"),
     setNextRequest: nat(() => undefined),
   });
 

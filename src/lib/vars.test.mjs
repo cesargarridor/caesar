@@ -87,3 +87,75 @@ test("URL con variables {{MS_MERCHANT}}/api/... y VarInput sin duplicación de t
   assert.ok(cssSrc.includes("input.caesar-transparent-text::selection"));
   assert.ok(cssSrc.includes("-webkit-text-fill-color: transparent !important"));
 });
+
+test("substitute: el perfil pisa, claves con espacios y variables anidadas", async () => {
+  const { substitute } = await import("./vars.ts");
+  const globals = [{ key: "host", value: "g.example", enabled: true }, { key: "base", value: "https://{{host}}/api", enabled: true }];
+  const coll = [{ key: "token", value: "c", enabled: true }];
+  const prof = [{ key: "host ", value: "p.example", enabled: true }, { key: "token", value: "p", enabled: false }];
+  const all = [...globals, ...coll, ...prof];
+  assert.equal(substitute("{{base}}/x?t={{ token }}", all), "https://p.example/api/x?t=c");
+  assert.equal(substitute("{{nope}}", all), "{{nope}}");
+  // ciclos: no se cuelga y deja la variable sin resolver
+  assert.equal(substitute("{{a}}", [{ key: "a", value: "{{b}}", enabled: true }, { key: "b", value: "{{a}}", enabled: true }]), "{{a}}");
+});
+
+test("resolveVars da el valor final y missingProfileKeys", async () => {
+  const { missingProfileKeys } = await import("./vars.ts");
+  const r = resolveVars([{ key: "base", value: "{{host}}/v1", enabled: true }], [], [{ key: "host", value: "dev", enabled: true }]);
+  assert.equal(r.find((x) => x.key === "base").final, "dev/v1");
+  const a = { id: "a", name: "A", vars: [{ key: "host", value: "", enabled: true }] };
+  const b = { id: "b", name: "B", vars: [{ key: "host", value: "", enabled: true }, { key: "token", value: "", enabled: true }] };
+  assert.deepEqual(missingProfileKeys(a, [a, b]), ["token"]);
+  assert.deepEqual(missingProfileKeys(b, [a, b]), []);
+});
+
+test("routeScriptVars + applyVarChanges reparten por ámbito", async () => {
+  const { routeScriptVars, applyVarChanges } = await import("./vars.ts");
+  const g = [{ key: "shared", value: "g", enabled: true }];
+  const c = [{ key: "cv", value: "1", enabled: true }];
+  const p = [{ key: "tok", value: "old", enabled: false }];
+  const r = routeScriptVars({ globals: g, coll: c, prof: p }, [
+    { key: "tok", value: "new", scope: "environment" },
+    { key: "cv", value: "2", scope: "auto" },
+    { key: "nuevo", value: "n", scope: "auto" },
+    { key: "x", value: "1", scope: "globals" },
+    { key: "shared", scope: "auto", unset: true },
+  ]);
+  assert.deepEqual(r.prof.map((x) => x.key), ["tok"]);
+  assert.deepEqual(r.coll.map((x) => x.key), ["cv"]);
+  assert.deepEqual(r.globals.map((x) => x.key), ["nuevo", "x", "shared"]);
+  // al escribir queda activada
+  assert.deepEqual(applyVarChanges(p, r.prof), [{ key: "tok", value: "new", enabled: true }]);
+  assert.deepEqual(applyVarChanges(g, r.globals).map((x) => x.key), ["nuevo", "x"]);
+  // sin perfil activo, environment cae en la colección
+  assert.deepEqual(routeScriptVars({ globals: [], coll: [], prof: null }, [{ key: "a", value: "1", scope: "environment" }]).coll.length, 1);
+});
+
+test("dinámicas, nombres con {{ }} y exportar perfil a Postman", async () => {
+  const { substitute, normKey, profileToPostmanEnv } = await import("./vars.ts");
+  assert.match(substitute("{{$guid}}", []), /^[0-9a-f-]{36}$/);
+  assert.match(substitute("{{$timestamp}}", []), /^\d{10}$/);
+  // si el usuario define $timestamp, manda la suya
+  assert.equal(substitute("{{$timestamp}}", [{ key: "$timestamp", value: "1", enabled: true }]), "1");
+  assert.equal(normKey(" {{ host }} "), "host");
+  assert.equal(substitute("{{host}}", [{ key: "{{host}}", value: "h", enabled: true }]), "h");
+  const env = parsePostmanEnv(JSON.parse(profileToPostmanEnv({ id: "p", name: "Dev", vars: [{ key: "a", value: "1", enabled: true, secret: true }, { key: "b", value: "2", enabled: false }] })));
+  assert.deepEqual(env, { kind: "environment", name: "Dev", vars: [{ key: "a", value: "1", enabled: true, secret: true }, { key: "b", value: "2", enabled: false }] });
+});
+
+test("Insomnia: subentornos -> perfiles y exportar YAML con perfiles", async () => {
+  const { detectAndParse, exportYaml, exportHar } = await import("./interchange.ts");
+  const yaml = exportYaml(
+    { type: "folder", name: "C", children: [{ type: "request", name: "r", method: "GET", url: "{{base}}/x", params: [], headers: [], body: { mode: "none", raw: "", formdata: [], urlencoded: [] }, auth: { type: "none" } }], variables: [{ key: "base", value: "https://{{host}}", enabled: true }] },
+    [],
+    [{ id: "1", name: "Dev", vars: [{ key: "host", value: "dev", enabled: true }] }, { id: "2", name: "Prod", vars: [{ key: "host", value: "prod", enabled: true }] }],
+  );
+  const back = detectAndParse(yaml);
+  assert.equal(back.kind, "ready");
+  assert.deepEqual(back.data.variables, [{ key: "base", value: "https://{{host}}", enabled: true }]);
+  assert.deepEqual(back.data.profiles.map((p) => [p.name, p.vars[0].value]), [["Dev", "dev"], ["Prod", "prod"]]);
+  // HAR: el perfil activo pisa y se resuelven anidadas
+  const har = JSON.parse(exportHar({ type: "folder", name: "C", children: [{ type: "request", name: "r", method: "GET", url: "{{base}}/x", params: [], headers: [], body: { mode: "none", raw: "", formdata: [], urlencoded: [] }, auth: { type: "none" } }], variables: [{ key: "base", value: "https://{{host}}", enabled: true }, { key: "host", value: "coll", enabled: false }] }, [{ key: "host", value: "glob", enabled: true }], [{ key: "host", value: "prof", enabled: true }]));
+  assert.equal(har.log.entries[0].request.url, "https://prof/x");
+});

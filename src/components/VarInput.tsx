@@ -1,16 +1,43 @@
-import { useEffect, useLayoutEffect, useRef, type CSSProperties, type InputHTMLAttributes, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, type CSSProperties, type InputHTMLAttributes, type ReactNode } from "react";
+import { DYNAMIC_VARS } from "../lib/vars";
+import { t } from "../lib/i18n";
 
 const VAR = /\{\{[^{}\n]*\}\}/g;
 
-/** Texto con las variables {{x}} en otro color (el mismo que en el body JSON). */
-export function paintVars(text: string): ReactNode[] {
+/**
+ * Claves de las variables que se resuelven ahora (globales + colección + perfil activo, solo activadas).
+ * null = no se sabe (fuera del proveedor): todas se pintan igual.
+ */
+export const KnownVarsContext = createContext<ReadonlySet<string> | null>(null);
+
+const varName = (token: string) => token.slice(2, -2).trim();
+const isKnown = (name: string, known: ReadonlySet<string> | null) => !known || known.has(name) || Object.prototype.hasOwnProperty.call(DYNAMIC_VARS, name);
+
+/** Nombres de las {{variables}} del texto que no están definidas (sin repetir). */
+export function unknownVars(text: string, known: ReadonlySet<string> | null): string[] {
+  if (!known || !text.includes("{{")) return [];
+  const out: string[] = [];
+  for (const m of text.matchAll(VAR)) {
+    const k = varName(m[0]);
+    if (k && !isKnown(k, known) && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+/** Texto con las variables {{x}} en otro color (el mismo que en el body JSON); las que no existen, en rojo y subrayadas. */
+export function paintVars(text: string, known: ReadonlySet<string> | null = null): ReactNode[] {
   const out: ReactNode[] = [];
   let last = 0;
   let n = 0;
   for (const m of text.matchAll(VAR)) {
     const i = m.index ?? 0;
     if (i > last) out.push(text.slice(last, i));
-    out.push(<span key={n++} style={{ color: "var(--t-hl)" }}>{m[0]}</span>);
+    const ok = isKnown(varName(m[0]), known);
+    out.push(
+      <span key={n++} style={ok ? { color: "var(--t-hl)" } : { color: "var(--t-bad)", textDecoration: "underline wavy", textDecorationThickness: "1px" }}>
+        {m[0]}
+      </span>,
+    );
     last = i + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
@@ -29,6 +56,9 @@ export default function VarInput({ className = "", style, onScroll, onSelect, on
   const ov = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLSpanElement>(null);
   const has = props.type !== "password" && /\{\{[^{}\n]*\}\}/.test(props.value);
+  const known = useContext(KnownVarsContext);
+  const missing = has ? unknownVars(props.value, known) : [];
+  const missingTitle = missing.length ? `${t("Variable sin definir (se enviará tal cual)")}: ${missing.join(", ")}` : undefined;
 
   const syncScroll = () => {
     const i = ref.current;
@@ -99,6 +129,7 @@ export default function VarInput({ className = "", style, onScroll, onSelect, on
         ref={ref}
         style={inputStyle}
         className={`${className.replace(/\bflex-1\b/, "")} w-full ${has ? "caesar-transparent-text" : ""}`}
+        title={props.title ?? missingTitle}
         onScroll={(e) => {
           syncScroll();
           onScroll?.(e);
@@ -128,7 +159,7 @@ export default function VarInput({ className = "", style, onScroll, onSelect, on
           style={{ boxSizing: "border-box" }}
         >
           <span ref={inner} className="inline-block will-change-transform">
-            {paintVars(props.value)}
+            {paintVars(props.value, known)}
           </span>
         </div>
       )}

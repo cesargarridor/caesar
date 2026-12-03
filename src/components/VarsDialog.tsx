@@ -137,7 +137,10 @@ export default function VarsDialog({ section, collTab = "vars", vars, onVars, pr
                       {resolved.map((r) => (
                         <tr key={r.key} className="border-t border-fg/10">
                           <td className="py-1.5 pr-3 font-mono text-xs" style={{ color: "var(--t-hl)" }}>{`{{${r.key}}}`}</td>
-                          <td className="max-w-[18rem] truncate py-1.5 pr-3 font-mono text-xs text-mist">{r.secret ? "••••••••" : r.value}</td>
+                          <td className="max-w-[18rem] truncate py-1.5 pr-3 font-mono text-xs text-mist" title={r.secret ? undefined : r.final !== r.value ? `${r.value} → ${r.final}` : r.final}>
+                            {r.secret ? "••••••••" : r.final}
+                            {!r.secret && r.final !== r.value && <span className="ml-1.5 text-slate">({r.value})</span>}
+                          </td>
                           <td className="py-1.5 text-xs text-slate">
                             {t(SCOPE_LABEL[r.scope])}
                             {r.shadowed.length > 0 && <span title={t("Pisa a")}> · {t("pisa a")} {r.shadowed.map((s) => t(SCOPE_LABEL[s])).join(", ")}</span>}

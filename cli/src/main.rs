@@ -35,8 +35,65 @@ impl Outcome {
     }
 }
 
-/// Sustituye `{{variable}}`; las desconocidas se dejan tal cual.
+/// Profundidad máxima al resolver variables que usan otras (`{{base}}` = `https://{{host}}`). Corta ciclos.
+const MAX_VAR_DEPTH: usize = 10;
+
+/// 64 bits aleatorios sin dependencias: `RandomState` trae una semilla aleatoria por proceso; se mezcla con un contador.
+fn rand_u64() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.finish()
+}
+
+/// Variables dinámicas de Postman (`{{$guid}}`, `{{$timestamp}}`…), si nadie define una con ese nombre.
+fn dynamic_var(key: &str) -> Option<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    match key {
+        "$guid" | "$randomUUID" => {
+            let (a, b) = (rand_u64(), rand_u64());
+            let b = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000; // variante RFC 4122
+            Some(format!(
+                "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+                a >> 32,
+                (a >> 16) & 0xffff,
+                a & 0x0fff,
+                b >> 48,
+                b & 0xffff_ffff_ffff
+            ))
+        }
+        "$timestamp" => Some(now.as_secs().to_string()),
+        "$isoTimestamp" => {
+            let secs = now.as_secs() as i64;
+            let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+            // Días desde 1970 → fecha civil (algoritmo de Howard Hinnant).
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+            Some(format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, now.subsec_millis()))
+        }
+        "$randomInt" => Some((rand_u64() % 1001).to_string()),
+        "$randomBoolean" => Some((rand_u64() % 2 == 0).to_string()),
+        _ => None,
+    }
+}
+
+/// Sustituye `{{variable}}`; las desconocidas se dejan tal cual. Si el valor contiene otras `{{x}}`, también se resuelven.
 fn substitute(s: &str, vars: &HashMap<String, String>) -> String {
+    expand(s, vars, &mut Vec::new())
+}
+
+fn expand(s: &str, vars: &HashMap<String, String>, stack: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find("{{") {
@@ -44,9 +101,18 @@ fn substitute(s: &str, vars: &HashMap<String, String>) -> String {
         match rest[i + 2..].find("}}") {
             Some(j) => {
                 let key = rest[i + 2..i + 2 + j].trim();
+                let raw = &rest[i..i + 2 + j + 2];
                 match vars.get(key) {
-                    Some(v) => out.push_str(v),
-                    None => out.push_str(&rest[i..i + 2 + j + 2]),
+                    Some(v) if !stack.iter().any(|k| k == key) && stack.len() < MAX_VAR_DEPTH => {
+                        stack.push(key.to_string());
+                        out.push_str(&expand(v, vars, stack));
+                        stack.pop();
+                    }
+                    Some(_) => out.push_str(raw),
+                    None => match dynamic_var(key) {
+                        Some(v) => out.push_str(&v),
+                        None => out.push_str(raw),
+                    },
                 }
                 rest = &rest[i + 2 + j + 2..];
             }
@@ -65,7 +131,8 @@ fn kv_list(v: &Value) -> Vec<(String, String)> {
         .map(|a| {
             a.iter()
                 .filter(|x| x["disabled"].as_bool() != Some(true) && x["enabled"].as_bool() != Some(false))
-                .filter_map(|x| Some((x["key"].as_str()?.to_string(), x["value"].as_str().unwrap_or("").to_string())))
+                .filter_map(|x| Some((x["key"].as_str()?.trim().to_string(), x["value"].as_str().unwrap_or("").to_string())))
+                .filter(|(k, _)| !k.is_empty())
                 .collect()
         })
         .unwrap_or_default()
@@ -420,6 +487,18 @@ mod tests {
         let mut v = HashMap::new();
         v.insert("id".into(), "7".into());
         assert_eq!(substitute("/u/{{id}}/{{ id }}/{{x}}/{{abierta", &v), "/u/7/7/{{x}}/{{abierta");
+        // anidadas y ciclos
+        v.insert("host".into(), "h".into());
+        v.insert("base".into(), "https://{{host}}/{{id}}".into());
+        v.insert("a".into(), "{{b}}".into());
+        v.insert("b".into(), "{{a}}".into());
+        assert_eq!(substitute("{{base}}", &v), "https://h/7");
+        assert_eq!(substitute("{{a}}", &v), "{{a}}");
+        // dinámicas
+        let g = substitute("{{$guid}}", &v);
+        assert_eq!((g.len(), &g[14..15]), (36, "4"));
+        assert_ne!(g, substitute("{{$guid}}", &v));
+        assert!(substitute("{{$isoTimestamp}}", &v).ends_with('Z'));
     }
 
     #[test]

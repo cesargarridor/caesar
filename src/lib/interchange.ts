@@ -2,8 +2,8 @@
 // El formato JSON v2.1 lo procesa Rust al importar (parse_collection_content) y collectionExport.ts al exportar.
 import { gqlRaw } from "./graphql.ts";
 import YAML from "yaml";
-import { parsePostmanEnv, type PostmanEnv } from "./vars.ts";
-import type { AuthData, BodyData, ImportedCollection, KV, RequestNode, TreeNode } from "../types";
+import { parsePostmanEnv, substitute, varMap, type PostmanEnv } from "./vars.ts";
+import type { AuthData, BodyData, ImportedCollection, KV, RequestNode, TreeNode, VarProfile } from "../types";
 
 export type ExportFormat = "json" | "yaml" | "har";
 
@@ -234,11 +234,10 @@ function parseListDoc(doc: Obj): ImportedCollection {
   const base =
     res.find((r) => r._type === "environment" && str(r.parentId) === wsId && !r.isPrivate) ??
     res.find((r) => r._type === "environment" && str(r.parentId) === wsId);
-  // Si el entorno base no trae valores, se completan con los de sus subentornos.
+  // Los subentornos (Desarrollo, Producción…) se importan como perfiles; el base, como variables de la colección.
   const subs = res.filter((r) => r._type === "environment" && r !== base && (str(r.parentId) === str(base?._id) || str(r.parentId) === wsId));
-  const variables = envVars(base?.data, ...subs.map((r) => r.data));
   const name = str(ws?.name) || "Colección importada";
-  return { root: { type: "folder", name, children: childrenOf(wsId) }, variables };
+  return { root: { type: "folder", name, children: childrenOf(wsId) }, variables: envVars(base?.data), profiles: envProfiles(subs) };
 }
 
 // ───────────────────────── v5 (YAML con árbol "collection") ─────────────────────────
@@ -255,8 +254,16 @@ function parseTreeDoc(doc: Obj): ImportedCollection {
   const subs = envs.flatMap((e) => arr(e.subEnvironments));
   return {
     root: { type: "folder", name: str(doc.name) || "Colección importada", children: arr(doc.collection).map(v5Node) },
-    variables: envVars(...envs.map((e) => e.data), ...subs.map((e) => e.data)),
+    variables: envVars(...envs.map((e) => e.data)),
+    profiles: envProfiles(subs),
   };
+}
+
+/** Subentornos de Insomnia → perfiles (los que no traen variables se omiten). */
+function envProfiles(subs: Obj[]): { name: string; vars: KV[] }[] {
+  return subs
+    .map((e, i) => ({ name: str(e.name).trim() || `Entorno ${i + 1}`, vars: envVars(e.data) }))
+    .filter((p) => p.vars.length > 0);
 }
 
 // ───────────────────────── HAR ─────────────────────────
@@ -324,8 +331,8 @@ function reqBody(n: RequestNode): BodyData {
 
 /** Sustituye {{variable}} por su valor (para HAR, que no tiene variables). Las desconocidas se dejan tal cual. */
 function resolver(vars: KV[]) {
-  const map = new Map(vars.filter((v) => v.enabled && v.key).map((v) => [v.key, v.value]));
-  return (s: string) => s.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (m, k: string) => map.get(k) ?? m);
+  const map = varMap(vars);
+  return (s: string) => substitute(s, map);
 }
 
 function collectRequests(nodes: TreeNode[], prefix: string[] = []): { path: string[]; req: RequestNode }[] {
@@ -334,10 +341,10 @@ function collectRequests(nodes: TreeNode[], prefix: string[] = []): { path: stri
   );
 }
 
-export function exportHar(root: TreeNode, globals: KV[]): string {
+/** HAR con las variables ya resueltas: perfil activo > colección > globales (como al enviar). */
+export function exportHar(root: TreeNode, globals: KV[], profile: KV[] = []): string {
   const own = root.type === "folder" ? root.variables ?? [] : [];
-  const have = new Set(own.map((v) => v.key));
-  const sub = resolver([...own, ...globals.filter((v) => !have.has(v.key))]);
+  const sub = resolver([...globals, ...own, ...profile]);
   // HAR no tiene WebSockets: se omiten.
   const items = collectRequests(root.type === "folder" ? root.children : [root]).filter(({ req }) => req.kind !== "ws");
   const now = new Date().toISOString();
@@ -479,10 +486,15 @@ function insNodeOut(n: TreeNode, i: number): Obj {
 }
 
 /** YAML v5 de colección. */
-export function exportYaml(root: TreeNode, globals: KV[]): string {
+export function exportYaml(root: TreeNode, globals: KV[], profiles: VarProfile[] = []): string {
   const own = root.type === "folder" ? root.variables ?? [] : [];
-  const have = new Set(own.map((v) => v.key));
-  const vars = [...own, ...globals.filter((v) => !have.has(v.key))].filter((v) => v.enabled && v.key);
+  // Entorno base: colección > globales (solo activadas). Los perfiles van como subentornos.
+  const base = varMap([...globals, ...own]);
+  const subs = profiles.map((p, i) => ({
+    name: p.name,
+    meta: { id: rid("env"), created: Date.now(), modified: Date.now(), isPrivate: false, sortKey: i },
+    data: Object.fromEntries([...varMap(p.vars)].map(([k, v]) => [k, toEnvVars(v)])),
+  }));
   const stamp = Date.now();
   const doc = {
     type: "collection.insomnia.rest/5.0",
@@ -493,7 +505,8 @@ export function exportYaml(root: TreeNode, globals: KV[]): string {
     environments: {
       name: "Base Environment",
       meta: { id: rid("env"), created: stamp, modified: stamp, isPrivate: false },
-      data: Object.fromEntries(vars.map((v) => [v.key, v.value])),
+      data: Object.fromEntries([...base].map(([k, v]) => [k, toEnvVars(v)])),
+      ...(subs.length ? { subEnvironments: subs } : {}),
     },
   };
   return YAML.stringify(doc);

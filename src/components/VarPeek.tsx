@@ -32,8 +32,13 @@ export function variableAt(text: string, caret: number): string | null {
   return null;
 }
 
+const same = (v: KV, key: string) => v.key.trim() === key;
+/** Guardar desde aquí deja la variable activada: si estaba desactivada, el valor nuevo no se usaría al enviar. */
 const upsert = (list: KV[], key: string, value: string): KV[] =>
-  list.some((v) => v.key === key) ? list.map((v) => (v.key === key ? { ...v, value } : v)) : [...list, { key, value, enabled: true }];
+  list.some((v) => same(v, key)) ? list.map((v) => (same(v, key) ? { ...v, value, enabled: true } : v)) : [...list, { key, value, enabled: true }];
+/** La que se usa al enviar: la activada; si no hay, la primera aunque esté desactivada. */
+const pick = (list: KV[] | null | undefined, key: string) => list?.find((v) => same(v, key) && v.enabled) ?? null;
+const has = (list: KV[] | null | undefined, key: string) => !!list?.some((v) => same(v, key));
 
 /**
  * Ctrl+clic (Cmd+clic en macOS) sobre una variable {{nombre}} de cualquier campo: abre una pestañita con su valor para verlo y
@@ -47,11 +52,18 @@ export default function VarPeek({ vars, onVars, profile, onProfileVars, collVars
   const ref = useRef({ vars, collVars, profVars: profile?.vars ?? null });
   ref.current = { vars, collVars, profVars: profile?.vars ?? null };
 
-  const where = (name: string): "prof" | "coll" | "global" | "new" =>
-    profile?.vars.some((v) => v.key === name) ? "prof" : collVars?.some((v) => v.key === name) ? "coll" : vars.some((v) => v.key === name) ? "global" : "new";
+  /** Ámbito que manda (perfil > colección > global), contando solo las activadas; si ninguna lo está, donde exista. */
+  const where = (name: string): "prof" | "coll" | "global" | "new" => {
+    const p = profile?.vars;
+    if (pick(p, name)) return "prof";
+    if (pick(collVars, name)) return "coll";
+    if (pick(vars, name)) return "global";
+    return has(p, name) ? "prof" : has(collVars, name) ? "coll" : has(vars, name) ? "global" : "new";
+  };
   const current = (name: string) => {
     const { vars: g, collVars: c, profVars: p } = ref.current;
-    return (p?.find((v) => v.key === name) ?? c?.find((v) => v.key === name) ?? g.find((v) => v.key === name))?.value ?? "";
+    const v = pick(p, name) ?? pick(c, name) ?? pick(g, name) ?? [p, c, g].map((l) => l?.find((x) => same(x, name))).find(Boolean);
+    return v?.value ?? "";
   };
 
   useEffect(() => {

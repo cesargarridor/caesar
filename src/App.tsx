@@ -18,6 +18,7 @@ import TabBar from "./components/TabBar";
 import CurlImportDialog from "./components/CurlImportDialog";
 import MoveDialog from "./components/MoveDialog";
 import ProfileBar from "./components/ProfileBar";
+import { KnownVarsContext } from "./components/VarInput";
 import EmptyTabs from "./components/EmptyTabs";
 import RequestBar from "./components/RequestBar";
 import RequestTabs from "./components/RequestTabs";
@@ -54,11 +55,11 @@ import { useTheme } from "./lib/themes";
 import { generateCurl } from "./lib/curlOut";
 import { emptyRequest, looksLikeCurl, parseCurl } from "./lib/curl";
 import { countLocalRequests, localCollectionWarning, localCurlWarning } from "./lib/importWarn";
-import { buildExecuteArgs, normAuth, requestFromNode, resolveInherit } from "./lib/request";
+import { buildExecuteArgs, normAuth, requestFromNode, resolveInherit, varMap } from "./lib/request";
 import { signRequest, SIGNED_TYPES } from "./lib/authSign";
 import { applyUrlEdit, buildUrl } from "./lib/url";
 import { exportCollection } from "./lib/collectionExport";
-import { collectNestedVars, foldNestedVars, importSummary, mergeGlobals, profileFromEnv, type ImportCounts } from "./lib/vars";
+import { applyVarChanges, collectNestedVars, foldNestedVars, importSummary, mergeGlobals, profileFromEnv, routeScriptVars, type ImportCounts } from "./lib/vars";
 import { detectAndParse, exportExt, exportFileName, exportHar, exportYaml, type ExportFormat } from "./lib/interchange";
 import {
   addChild, addFolder, ensureIds, getAt, moveCollection, moveNode, moveRelative, newFolderNode, newGqlNode, newRequestNode, newWsNode, nodeFromRequest, pathAfterDelete, pathAfterInsert,
@@ -123,6 +124,7 @@ const newId = () => `t${Date.now().toString(36)}${(idSeq++).toString(36)}`;
 const blankTab = (): Tab => ({ id: newId(), req: emptyRequest(), path: null, name: t("Nueva petición"), dirty: false });
 
 /** Pestaña "fantasma" para cuando no hay ninguna abierta: nunca está en `tabs`, así los parches por id no hacen nada. */
+const NO_VARS: KV[] = [];
 const NO_TAB: Tab = { id: "", req: emptyRequest(), path: null, name: "", dirty: false };
 
 /** Tabs guardadas: se valida la forma por si el formato cambió. */
@@ -320,11 +322,13 @@ export default function App() {
   /** Colección (carpeta raíz) a la que pertenece la pestaña activa y sus variables; pisan a las globales. */
   const rootIdx = active.path !== null ? Number(active.path.split("/")[0]) : null;
   const rootNode = rootIdx !== null ? collections[rootIdx] : undefined;
-  const collVars: KV[] = rootNode && rootNode.type === "folder" ? rootNode.variables ?? [] : [];
+  const collVars: KV[] = (rootNode && rootNode.type === "folder" ? rootNode.variables : undefined) ?? NO_VARS;
   /** Perfil de variables activo (selector junto a «Enviar»). Pisa a las globales y a las de la colección. */
   const activeProfile = profiles.list.find((p) => p.id === profiles.active) ?? null;
-  const profVars: KV[] = activeProfile?.vars ?? [];
+  const profVars: KV[] = activeProfile?.vars ?? NO_VARS;
   const effVars = useMemo(() => [...vars, ...collVars, ...profVars], [vars, collVars, profVars]);
+  /** Claves que se resuelven ahora: las {{x}} que no estén aquí se pintan en rojo en los campos. */
+  const knownVars = useMemo(() => new Set(varMap(effVars).keys()), [effVars]);
   /** Autorización efectiva: con "Inherit" sube por las carpetas hasta la de la colección. */
   const effAuth = useMemo(() => resolveInherit(req.auth, collections, active.path), [req.auth, collections, active.path]);
   const res = results[active.id] ?? { response: null, error: null };
@@ -441,14 +445,20 @@ export default function App() {
       const vs = Array.isArray(w.vars) ? w.vars : [];
       // Versiones anteriores no traen perfiles: en ese caso se conservan los locales.
       const pr = w.envs === undefined ? null : normProfiles(w.envs);
+      // El perfil elegido es de este equipo: lo que llega de otro no lo cambia (si sigue existiendo).
+      // Equipo sin perfiles todavía (primera sincronización): se adopta el activo que llega.
+      const keepActive = (p: ProfilesState, local: ProfilesState): ProfilesState => ({
+        ...p,
+        active: local.list.length === 0 ? p.active : local.active && p.list.some((x) => x.id === local.active) ? local.active : null,
+      });
       if (w.id === wsId) {
         setCollections(cols);
         setVars(vs);
-        if (pr) setProfiles(pr);
+        if (pr) setProfiles((cur) => keepActive(pr, cur));
       } else {
         save(wsKey("collections", w.id), cols);
         save(wsKey("vars", w.id), vs);
-        if (pr) save(wsKey("envs", w.id), pr);
+        if (pr) save(wsKey("envs", w.id), keepActive(pr, loadProfiles(w.id)));
       }
     }
     for (const old of wsList) if (!list.some((w) => w.id === old.id) && old.id !== wsId) removeWsData(old.id);
@@ -661,6 +671,11 @@ export default function App() {
           const root: TreeNode = imported.root.type === "folder" ? { ...imported.root, variables } : imported.root;
           roots.push(ensureIds([root])[0]);
           counts.collections++;
+          // Subentornos (Insomnia) → perfiles nuevos, sin activar.
+          for (const env of imported.profiles ?? []) {
+            newProfiles.push(profileFromEnv(env, [...profiles.list, ...newProfiles], newProfileId()));
+            counts.profiles++;
+          }
         } catch (e) {
           errors.push(`${file.name}: ${errMsg(e)}`);
         }
@@ -689,7 +704,7 @@ export default function App() {
   // ───── colecciones de equipo ─────
   const [teamDialog, setTeamDialog] = useState<null | { kind: "new" } | { kind: "shareWs" } | { kind: "infoWs" } | { kind: "share" | "info"; path: string }>(null);
   const team = useTeamSync(collections, setCollections, (kind, text) => setNotice({ kind, text }));
-  const wsTeam = useWorkspaceTeam({ wsList, wsId, collections, vars, setCollections, setVars, setWsList, notify: (kind, text) => setNotice({ kind, text }) });
+  const wsTeam = useWorkspaceTeam({ wsList, wsId, collections, vars, setCollections, setVars, profiles, setProfiles, setWsList, notify: (kind, text) => setNotice({ kind, text }) });
   const activeWsTeam = wsList.find((w) => w.id === wsId)?.team;
 
   // Botón de sincronización rápida (abajo a la izquierda): sincroniza la cuenta entre ordenadores y, si hace falta, el espacio y las colecciones compartidas.
@@ -723,9 +738,10 @@ export default function App() {
       // El código era de un espacio entero: se crea un espacio nuevo con su contenido.
       const id = newWsId();
       const cols = ensureIds(wsp.collections);
-      const h = hashJson(wsPayloadJson(wsp.name, cols, wsp.vars));
+      const h = hashJson(wsPayloadJson(wsp.name, cols, wsp.vars, wsp.vars !== null ? wsp.envs : null));
       save(wsKey("collections", id), cols);
       save(wsKey("vars", id), wsp.vars ?? []);
+      if (wsp.vars !== null && wsp.envs) save(wsKey("envs", id), { list: wsp.envs, active: null });
       setWsList((l) => [...l, { id, name: wsp.name, team: { code: norm, owner: doc.owner, seen: doc.updatedAt, h, vars: wsp.vars !== null } }]);
       enterWs(id);
       setTeamDialog(null);
@@ -745,7 +761,7 @@ export default function App() {
     const ws = wsList.find((w) => w.id === wsId);
     if (!ws) throw new Error(t("Espacio no encontrado."));
     if (hasTeamCollections(collections)) throw new Error(t("Este espacio tiene colecciones de equipo: deja de compartirlas antes de compartir el espacio entero."));
-    const json = wsPayloadJson(ws.name, collections, includeVars ? vars : null);
+    const json = wsPayloadJson(ws.name, collections, includeVars ? vars : null, includeVars ? profiles.list : null);
     const code = await teamPublish(json).catch(planThrow);
     const norm = normCode(code);
     setWsList((l) => l.map((w) => (w.id === wsId ? { ...w, team: { code: norm, owner: true, seen: Date.now(), h: hashJson(json), vars: includeVars } } : w)));
@@ -785,7 +801,7 @@ export default function App() {
   const backupBeforeShare = async (path: string, format: ExportFormat) => {
     const node = getAt(collections, path);
     if (!node) return;
-    const text = format === "yaml" ? exportYaml(node, vars) : format === "har" ? exportHar(node, vars) : exportCollection(node, vars);
+    const text = format === "yaml" ? exportYaml(node, vars, profiles.list) : format === "har" ? exportHar(node, vars, profVars) : exportCollection(node, vars);
     const saved = await saveTextFile(exportFileName(node.name, format), text, exportExt(format));
     if (!saved) throw new Error(t("No se guardó la copia de seguridad."));
   };
@@ -1001,7 +1017,7 @@ export default function App() {
     const node = getAt(collections, path);
     if (!node) return;
     try {
-      const text = format === "yaml" ? exportYaml(node, vars) : format === "har" ? exportHar(node, vars) : exportCollection(node, vars);
+      const text = format === "yaml" ? exportYaml(node, vars, profiles.list) : format === "har" ? exportHar(node, vars, profVars) : exportCollection(node, vars);
       const saved = await saveTextFile(exportFileName(node.name, format), text, exportExt(format));
       if (saved) setNotice({ kind: "ok", text: t("Colección exportada: {0}", saved) });
     } catch (e) {
@@ -1115,7 +1131,7 @@ export default function App() {
     if (req.kind === "ws") {
       // WebSocket: Ctrl/Cmd+Enter envía el mensaje si hay conexión; si no, conecta.
       const st = wsStatusOf(active.id);
-      if (st === "connected") sendDraft(active.id, req).catch((e) => setNotice({ kind: "err", text: t(String((e as Error)?.message ?? e)) }));
+      if (st === "connected") sendDraft(active.id, req, effVars).catch((e) => setNotice({ kind: "err", text: t(String((e as Error)?.message ?? e)) }));
       else if (st === "disconnected") {
         const err = startWs(active.id, req, effAuth, effVars);
         if (err) setNotice({ kind: "err", text: err });
@@ -1141,7 +1157,7 @@ export default function App() {
       // Tests / automatizaciones post-respuesta (intérprete propio, sin eval ni red).
       let script: ScriptResult | null = null;
       if (req.tests?.trim()) {
-        const working = new Map(effVars.filter((v) => v.enabled && v.key).map((v) => [v.key, v.value]));
+        const working = varMap(effVars);
         script = runScript(req.tests, {
           body: response.body,
           status: response.status,
@@ -1150,33 +1166,17 @@ export default function App() {
           headers: response.headers,
           vars: working,
         });
-        const { sets, unsets } = script;
-        if (sets.length || unsets.length) {
-          const apply = (cur: KV[], own: (k: string) => boolean, add: boolean) => {
-            let next = cur.filter((v) => !(unsets.includes(v.key) && own(v.key)));
-            for (const s of sets) {
-              if (!own(s.key)) continue;
-              next = next.some((v) => v.key === s.key)
-                ? next.map((v) => (v.key === s.key ? { ...v, value: s.value, enabled: true } : v))
-                : add
-                  ? [...next, { key: s.key, value: s.value, enabled: true }]
-                  : next;
-            }
-            return next;
-          };
-          // Si la variable ya existe en el perfil activo se actualiza ahí; si no, en la colección; y si no, en las globales.
-          const inProf = new Set(profVars.map((v) => v.key));
-          const inColl = new Set(collVars.map((v) => v.key).filter((k) => !inProf.has(k)));
-          setVars((cur) => apply(cur, (k) => !inColl.has(k) && !inProf.has(k), true));
-          if (activeProfile && inProf.size) {
+        if (script.changes.length) {
+          // pm.environment → perfil activo, pm.collectionVariables → colección, pm.globals → globales; pm.variables → donde ya exista.
+          const routed = routeScriptVars({ globals: vars, coll: rootIdx !== null ? collVars : null, prof: activeProfile ? profVars : null }, script.changes);
+          if (routed.globals.length) setVars((cur) => applyVarChanges(cur, routed.globals));
+          if (routed.prof.length && activeProfile) {
             const pid = activeProfile.id;
-            setProfiles((p) => ({ ...p, list: p.list.map((x) => (x.id === pid ? { ...x, vars: apply(x.vars, (k) => inProf.has(k), false) } : x)) }));
+            setProfiles((p) => ({ ...p, list: p.list.map((x) => (x.id === pid ? { ...x, vars: applyVarChanges(x.vars, routed.prof) } : x)) }));
           }
-          if (rootIdx !== null && inColl.size) {
+          if (routed.coll.length && rootIdx !== null) {
             setCollections((c) =>
-              updateAt(c, String(rootIdx), (n) =>
-                n.type === "folder" ? { ...n, variables: apply(n.variables ?? [], (k) => inColl.has(k), false) } : n,
-              ),
+              updateAt(c, String(rootIdx), (n) => (n.type === "folder" ? { ...n, variables: applyVarChanges(n.variables ?? [], routed.coll) } : n)),
             );
           }
         }
@@ -1329,6 +1329,7 @@ export default function App() {
   }, []);
 
   return (
+    <KnownVarsContext.Provider value={knownVars}>
     <div className="flex h-full">
       <Sidebar
         collections={collections}
@@ -1770,5 +1771,6 @@ export default function App() {
         />
       )}
     </div>
+    </KnownVarsContext.Provider>
   );
 }

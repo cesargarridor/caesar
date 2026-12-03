@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Eye, EyeOff, Lock, Search, Trash2 } from "lucide-react";
 import type { KV } from "../types";
 import { t } from "../lib/i18n";
-import { filterVarIdx } from "../lib/vars";
+import { filterVarIdx, normKey } from "../lib/vars";
 import VarInput from "./VarInput";
 
 interface Props {
@@ -24,6 +24,19 @@ export default function VarTable({ rows, onChange, compact = false, empty }: Pro
   const searchId = useId();
   const idx = filterVarIdx(rows, q);
   const named = rows.filter((r) => r.key).length;
+  // Avisos por fila: clave repetida (solo cuenta la última activada) o con caracteres que impiden usarla como {{clave}}.
+  const lastOf = new Map<string, number>();
+  rows.forEach((r, i) => {
+    const k = normKey(r.key);
+    if (k && r.enabled) lastOf.set(k, i);
+  });
+  const keyIssue = (i: number): string | null => {
+    const k = normKey(rows[i].key);
+    if (!k) return null;
+    if (/[{}]/.test(rows[i].key)) return t("El nombre no puede llevar llaves { }: escribe solo el nombre, sin {{ }}.");
+    if (rows[i].enabled && lastOf.get(k) !== i) return t("Nombre repetido: se usa la última fila activada con este nombre.");
+    return null;
+  };
 
   const update = (i: number, patch: Partial<KV>) => onChange(rows.map((r, n) => (n === i ? { ...r, ...patch } : r)));
   const setSecret = (i: number, on: boolean) => {
@@ -105,7 +118,16 @@ export default function VarTable({ rows, onChange, compact = false, empty }: Pro
               aria-label={t("Activar variable")}
               title={t("Activar o desactivar esta variable")}
             />
-            <VarInput data-vr={`k${i}`} className={input} placeholder={t("nombre")} aria-label={t("Variable")} value={row.key} onChange={(e) => update(i, { key: e.target.value })} />
+            <VarInput
+              data-vr={`k${i}`}
+              className={`${input} ${keyIssue(i) ? "!border-rose/70" : ""}`}
+              placeholder={t("nombre")}
+              aria-label={t("Variable")}
+              aria-invalid={keyIssue(i) ? true : undefined}
+              title={keyIssue(i) ?? undefined}
+              value={row.key}
+              onChange={(e) => update(i, { key: e.target.value })}
+            />
             {!compact && (
               <select
                 value={row.secret ? "secret" : "default"}

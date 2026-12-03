@@ -4,7 +4,8 @@ import { FOCUS_GAP_MS, hashJson } from "./useTeamSync";
 import { ensureIds } from "./tree";
 import { t } from "./i18n";
 import type { WsMeta } from "./workspaces";
-import type { KV, TreeNode } from "../types";
+import type { KV, ProfilesState, TreeNode, VarProfile } from "../types";
+import { normProfiles } from "./workspaces";
 
 /**
  * Espacio de trabajo compartido con un equipo: usa el mismo código y la misma nube que las colecciones de equipo,
@@ -18,24 +19,34 @@ export interface WsPayload {
   collections: TreeNode[];
   /** null = las variables no se comparten (cada persona conserva las suyas). */
   vars: KV[] | null;
+  /** Perfiles de variables (sin el activo, que es de cada persona). null = no vienen (versión anterior o no se comparten). */
+  envs: VarProfile[] | null;
 }
 
-/** JSON que viaja a la nube. Las colecciones van sin marca de equipo. */
-export function wsPayloadJson(name: string, collections: TreeNode[], vars: KV[] | null): string {
+/**
+ * JSON que viaja a la nube. Las colecciones van sin marca de equipo. Los perfiles solo se añaden si hay alguno,
+ * para que el contenido (y su huella) no cambie a quien no los usa.
+ */
+export function wsPayloadJson(name: string, collections: TreeNode[], vars: KV[] | null, envs: VarProfile[] | null = null): string {
   const cols = collections.map((n) => {
     if (n.type !== "folder") return n;
     const { team: _t, ...rest } = n as TreeNode & { team?: unknown };
     void _t;
     return rest as TreeNode;
   });
-  return JSON.stringify({ kind: "workspace", v: 1, name, collections: cols, vars });
+  return JSON.stringify({ kind: "workspace", v: 1, name, collections: cols, vars, ...(envs && envs.length ? { envs } : {}) });
 }
 
 export function parseWsPayload(json: string): WsPayload | null {
   try {
     const p = JSON.parse(json);
     if (p?.kind !== "workspace" || !Array.isArray(p.collections)) return null;
-    return { name: typeof p.name === "string" && p.name ? p.name : t("Personal"), collections: p.collections, vars: Array.isArray(p.vars) ? p.vars : null };
+    return {
+      name: typeof p.name === "string" && p.name ? p.name : t("Personal"),
+      collections: p.collections,
+      vars: Array.isArray(p.vars) ? p.vars : null,
+      envs: Array.isArray(p.envs) ? normProfiles({ list: p.envs, active: null }).list : null,
+    };
   } catch {
     return null;
   }
@@ -52,6 +63,8 @@ export function useWorkspaceTeam(args: {
   vars: KV[];
   setCollections: Dispatch<SetStateAction<TreeNode[]>>;
   setVars: Dispatch<SetStateAction<KV[]>>;
+  profiles: ProfilesState;
+  setProfiles: Dispatch<SetStateAction<ProfilesState>>;
   setWsList: Dispatch<SetStateAction<WsMeta[]>>;
   notify: (kind: "ok" | "err", text: string) => void;
 }) {
@@ -69,19 +82,26 @@ export function useWorkspaceTeam(args: {
   const patch = (id: string, p: Partial<NonNullable<WsMeta["team"]>>) =>
     a.current.setWsList((list) => list.map((w) => (w.id === id && w.team ? { ...w, team: { ...w.team, ...p } } : w)));
 
+  /** Lo que se comparte del espacio: con «compartir variables», las globales y los perfiles. */
+  const payload = (name: string, shareVars: boolean | undefined, cols: TreeNode[], vars: KV[], envs: VarProfile[]) =>
+    wsPayloadJson(name, cols, shareVars ? vars : null, shareVars ? envs : null);
+  /** Perfiles que llegan: se sustituye la lista y se conserva el perfil elegido aquí si sigue existiendo. */
+  const takeEnvs = (envs: VarProfile[]) =>
+    a.current.setProfiles((cur) => ({ list: envs, active: cur.active && envs.some((p) => p.id === cur.active) ? cur.active : null }));
+
   /** Sincroniza el espacio abierto. `pull` = el usuario pidió actualizar. Devuelve "changed" | "same" | "failed". */
   const run = async (pull: boolean, silent = false): Promise<"changed" | "same" | "failed"> => {
     while (busy.current) await sleep(150);
     if (conflictRef.current) return "same"; // en conflicto: no se toca nada hasta que el usuario elija
     busy.current = true;
     // Se lee todo de golpe, antes de cualquier espera.
-    const { wsList, wsId, collections, vars, setCollections, setVars, setWsList, notify } = a.current;
+    const { wsList, wsId, collections, vars, profiles, setCollections, setVars, setWsList, notify } = a.current;
     const ws = wsList.find((w) => w.id === wsId);
     try {
       const team = ws?.team;
       if (!ws || !team) return "same";
       const code = team.code;
-      const json = wsPayloadJson(ws.name, collections, team.vars ? vars : null);
+      const json = payload(ws.name, team.vars, collections, vars, profiles.list);
       const h = hashJson(json);
       const known = team.h;
 
@@ -96,12 +116,14 @@ export function useWorkspaceTeam(args: {
         if (!p) throw new Error(t("El espacio compartido no es válido."));
         const cols = ensureIds(p.collections);
         const vs = team.vars && p.vars ? p.vars : null;
+        const es = team.vars && p.envs ? p.envs : null;
         setCollections(cols);
         if (vs) setVars(vs);
+        if (es) takeEnvs(es);
         setWsList((list) =>
           list.map((w) =>
             w.id === ws.id && w.team
-              ? { ...w, name: p.name, team: { ...w.team, seen: doc.updatedAt, h: hashJson(wsPayloadJson(p.name, cols, team.vars ? vs ?? vars : null)) } }
+              ? { ...w, name: p.name, team: { ...w.team, seen: doc.updatedAt, h: hashJson(payload(p.name, team.vars, cols, vs ?? vars, es ?? profiles.list)) } }
               : w,
           ),
         );
@@ -154,7 +176,7 @@ export function useWorkspaceTeam(args: {
     const id = setTimeout(() => void run(false), 2000);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [args.collections, args.vars, args.wsId]);
+  }, [args.collections, args.vars, args.profiles.list, args.wsId]);
 
   // Al volver a la ventana: una comprobación de fechas del espacio abierto (nunca sondeo con la ventana en segundo plano).
   useEffect(() => {
@@ -177,12 +199,12 @@ export function useWorkspaceTeam(args: {
     conflict,
     /** Versión de la nube y versión local, para la vista de diferencias del conflicto. */
     loadDiff: async (): Promise<{ cloud: string; local: string } | null> => {
-      const { wsList, wsId, collections, vars, notify } = a.current;
+      const { wsList, wsId, collections, vars, profiles, notify } = a.current;
       const ws = wsList.find((w) => w.id === wsId);
       if (!ws?.team) return null;
       try {
         const doc = await teamPull(ws.team.code, 0);
-        return doc ? { cloud: doc.json, local: wsPayloadJson(ws.name, collections, ws.team.vars ? vars : null) } : null;
+        return doc ? { cloud: doc.json, local: payload(ws.name, ws.team.vars, collections, vars, profiles.list) } : null;
       } catch (e) {
         notify("err", errMsg(e));
         return null;
@@ -201,12 +223,14 @@ export function useWorkspaceTeam(args: {
         if (!p) throw new Error(t("El espacio compartido no es válido."));
         const cols = ensureIds(p.collections);
         const vs = ws.team.vars && p.vars ? p.vars : null;
+        const es = ws.team.vars && p.envs ? p.envs : null;
         a.current.setCollections(cols);
         if (vs) a.current.setVars(vs);
+        if (es) takeEnvs(es);
         a.current.setWsList((list) =>
           list.map((w) =>
             w.id === ws.id && w.team
-              ? { ...w, name: p.name, team: { ...w.team, seen: doc.updatedAt, h: hashJson(wsPayloadJson(p.name, cols, w.team.vars ? vs ?? a.current.vars : null)) } }
+              ? { ...w, name: p.name, team: { ...w.team, seen: doc.updatedAt, h: hashJson(payload(p.name, w.team.vars, cols, vs ?? a.current.vars, es ?? a.current.profiles.list)) } }
               : w,
           ),
         );
@@ -217,11 +241,11 @@ export function useWorkspaceTeam(args: {
     },
     /** «Forzar subida»: escribe lo local en la nube aunque pise lo del compañero. */
     resolveForce: async () => {
-      const { wsList, wsId, collections, vars, notify } = a.current;
+      const { wsList, wsId, collections, vars, profiles, notify } = a.current;
       const ws = wsList.find((w) => w.id === wsId);
       if (!ws?.team) return setConflict(false);
       try {
-        const json = wsPayloadJson(ws.name, collections, ws.team.vars ? vars : null);
+        const json = payload(ws.name, ws.team.vars, collections, vars, profiles.list);
         const stamp = await teamPush(ws.team.code, json, ws.team.seen, true);
         patch(ws.id, { seen: stamp, h: hashJson(json) });
         setConflict(false);

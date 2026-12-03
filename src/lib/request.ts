@@ -4,13 +4,9 @@ import { defaultSettings, emptyAuth } from "./curl.ts";
 import { clampTimeoutSecs } from "./prefs.ts";
 import { gqlRaw } from "./graphql.ts";
 import { normWsConfig } from "./ws.ts";
+import { substitute, varMap } from "./vars.ts";
 
-/** Reemplaza {{variable}} usando las variables definidas; las desconocidas se dejan tal cual. */
-export function substitute(s: string, vars: KV[]): string {
-  if (!s.includes("{{")) return s;
-  const map = new Map(vars.filter((v) => v.enabled && v.key).map((v) => [v.key, v.value]));
-  return s.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (m, k: string) => map.get(k) ?? m);
-}
+export { substitute, varMap };
 
 const b64 = (s: string) => {
   const bytes = new TextEncoder().encode(s);
@@ -21,7 +17,8 @@ const b64 = (s: string) => {
 
 /** Convierte el estado de la UI en los argumentos que espera el comando Rust. */
 export function buildExecuteArgs(req: RequestState, vars: KV[]) {
-  const sub = (s: string) => substitute(s, vars);
+  const map = varMap(vars);
+  const sub = (s: string) => substitute(s, map);
   const subKv = (list: KV[]): KV[] => list.map((k) => ({ ...k, key: sub(k.key), value: sub(k.value) }));
 
   let url = sub(buildUrl(req.url, req.params.map((p) => ({ ...p, key: p.key, value: p.value }))));

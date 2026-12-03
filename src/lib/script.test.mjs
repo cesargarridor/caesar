@@ -20,3 +20,14 @@ test("padStart normal funciona", () => {
   assert.deepEqual(r.errors, []);
   assert.equal(r.sets[0].value, "007");
 });
+
+test("ámbitos: pm.environment, pm.globals, pm.collectionVariables y pm.variables", () => {
+  const r = runScript(
+    'pm.environment.set("tok", "e"); pm.globals.set("g", 1); pm.collectionVariables.set("c", "x"); pm.variables.set("v", "y"); postman.setEnvironmentVariable("old", "z"); pm.environment.unset("gone");',
+    ctx(),
+  );
+  assert.deepEqual(
+    r.changes.map((c) => [c.key, c.scope, c.unset ? "unset" : c.value]),
+    [["tok", "environment", "e"], ["g", "globals", "1"], ["c", "collection", "x"], ["v", "auto", "y"], ["old", "environment", "z"], ["gone", "environment", "unset"]],
+  );
+});
