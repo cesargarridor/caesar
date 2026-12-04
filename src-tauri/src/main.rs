@@ -84,9 +84,14 @@ struct PmScript {
 
 /// Une los scripts `test` de una lista de eventos en un único texto.
 fn test_script(events: &[PmEvent]) -> String {
+    event_script(events, "test")
+}
+
+/// Une los scripts de un tipo de evento (`test` o `prerequest`) en un único texto.
+fn event_script(events: &[PmEvent], listen: &str) -> String {
     events
         .iter()
-        .filter(|e| e.listen.as_deref() == Some("test"))
+        .filter(|e| e.listen.as_deref() == Some(listen))
         .filter_map(|e| e.script.as_ref()?.exec.as_ref())
         .map(|x| match x {
             Value::Array(a) => a.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("\n"),
@@ -311,8 +316,11 @@ enum TreeNode {
         headers: Vec<Kv>,
         body: BodyData,
         auth: AuthData,
-        /// Script de tests (post-respuesta), heredado de colección/carpeta + propio.
+        /// Script de tests (post-respuesta), heredado de las carpetas + propio (el de la colección va aparte).
         tests: String,
+        /// Script pre-request, heredado de las carpetas + propio.
+        #[serde(skip_serializing_if = "String::is_empty")]
+        prerequest: String,
     },
 }
 
@@ -320,6 +328,11 @@ enum TreeNode {
 struct ImportedCollection {
     root: TreeNode,
     variables: Vec<Kv>,
+    /// Scripts de la colección (se ejecutan antes que los de cada petición, como en Postman).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    prerequest: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    tests: String,
 }
 
 fn value_to_string(v: &Option<Value>) -> String {
@@ -578,17 +591,18 @@ fn convert_body(body: Option<PmBody>) -> BodyData {
     }
 }
 
-fn convert_items(items: Vec<PmItem>, parent_auth: &AuthData, parent_tests: &str) -> Vec<TreeNode> {
+fn convert_items(items: Vec<PmItem>, parent_auth: &AuthData, parent_tests: &str, parent_pre: &str) -> Vec<TreeNode> {
     items
         .into_iter()
         .filter_map(|item| {
             let name = item.name.unwrap_or_else(|| "Sin nombre".to_string());
             let own_auth = convert_auth(item.auth).unwrap_or_else(|| parent_auth.clone());
             let tests = join_scripts(parent_tests, test_script(&item.event));
+            let prerequest = join_scripts(parent_pre, event_script(&item.event, "prerequest"));
             if let Some(children) = item.item {
                 return Some(TreeNode::Folder {
                     name,
-                    children: convert_items(children, &own_auth, &tests),
+                    children: convert_items(children, &own_auth, &tests, &prerequest),
                 });
             }
             match item.request? {
@@ -600,6 +614,7 @@ fn convert_items(items: Vec<PmItem>, parent_auth: &AuthData, parent_tests: &str)
                     body: convert_body(None),
                     auth: own_auth,
                     tests,
+                    prerequest,
                 }),
                 PmRequestField::Full(r) => Some(TreeNode::Request {
                     name,
@@ -609,6 +624,7 @@ fn convert_items(items: Vec<PmItem>, parent_auth: &AuthData, parent_tests: &str)
                     body: convert_body(r.body),
                     auth: convert_auth(r.auth).unwrap_or(own_auth),
                     tests,
+                    prerequest,
                 }),
             }
         })
@@ -626,9 +642,12 @@ fn parse_collection_json(content: &str) -> Result<ImportedCollection, String> {
     Ok(ImportedCollection {
         root: TreeNode::Folder {
             name: col.info.name.unwrap_or_else(|| "Colección importada".into()),
-            children: convert_items(col.item, &root_auth, &test_script(&col.event)),
+            // Los scripts de la colección se guardan en la colección (no se copian a cada petición).
+            children: convert_items(col.item, &root_auth, "", ""),
         },
         variables,
+        prerequest: event_script(&col.event, "prerequest"),
+        tests: test_script(&col.event),
     })
 }
 
@@ -1823,6 +1842,25 @@ mod security_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn importa_scripts_de_postman() {
+        let ev = |l: &str, s: &str| format!(r#"{{"listen":"{l}","script":{{"exec":["{s}"]}}}}"#);
+        let json = format!(
+            r#"{{"info":{{"name":"C","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"}},
+            "event":[{},{}],
+            "item":[{{"name":"F","event":[{}],"item":[{{"name":"r","event":[{},{}],"request":{{"method":"GET","url":"https://x"}}}}]}}]}}"#,
+            ev("prerequest", "col-pre"), ev("test", "col-test"), ev("prerequest", "f-pre"), ev("prerequest", "r-pre"), ev("test", "r-test")
+        );
+        let c = parse_collection_json(&json).expect("parse");
+        assert_eq!(c.prerequest, "col-pre");
+        assert_eq!(c.tests, "col-test");
+        let TreeNode::Folder { children, .. } = &c.root else { panic!() };
+        let TreeNode::Folder { children, .. } = &children[0] else { panic!() };
+        let TreeNode::Request { prerequest, tests, .. } = &children[0] else { panic!() };
+        assert_eq!(prerequest, "f-pre\nr-pre");
+        assert_eq!(tests, "r-test");
+    }
 
     #[test]
     fn blocks_metadata() {

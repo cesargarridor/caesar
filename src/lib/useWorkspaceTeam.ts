@@ -6,6 +6,7 @@ import { t } from "./i18n";
 import type { WsMeta } from "./workspaces";
 import type { KV, ProfilesState, TreeNode, VarProfile } from "../types";
 import { normProfiles } from "./workspaces";
+import { mergeShared, mergeSharedCollections, mergeSharedProfiles, sharedVars } from "./vars";
 
 /**
  * Espacio de trabajo compartido con un equipo: usa el mismo código y la misma nube que las colecciones de equipo,
@@ -28,13 +29,16 @@ export interface WsPayload {
  * para que el contenido (y su huella) no cambie a quien no los usa.
  */
 export function wsPayloadJson(name: string, collections: TreeNode[], vars: KV[] | null, envs: VarProfile[] | null = null): string {
+  // Variables solo con su valor INICIAL: el actual es de cada persona (como Postman).
   const cols = collections.map((n) => {
     if (n.type !== "folder") return n;
     const { team: _t, ...rest } = n as TreeNode & { team?: unknown };
     void _t;
-    return rest as TreeNode;
+    return (rest.type === "folder" && rest.variables ? { ...rest, variables: sharedVars(rest.variables) } : rest) as TreeNode;
   });
-  return JSON.stringify({ kind: "workspace", v: 1, name, collections: cols, vars, ...(envs && envs.length ? { envs } : {}) });
+  const sv = vars ? sharedVars(vars) : null;
+  const se = envs && envs.length ? envs.map((p) => ({ ...p, vars: sharedVars(p.vars) })) : null;
+  return JSON.stringify({ kind: "workspace", v: 1, name, collections: cols, vars: sv, ...(se ? { envs: se } : {}) });
 }
 
 export function parseWsPayload(json: string): WsPayload | null {
@@ -87,7 +91,7 @@ export function useWorkspaceTeam(args: {
     wsPayloadJson(name, cols, shareVars ? vars : null, shareVars ? envs : null);
   /** Perfiles que llegan: se sustituye la lista y se conserva el perfil elegido aquí si sigue existiendo. */
   const takeEnvs = (envs: VarProfile[]) =>
-    a.current.setProfiles((cur) => ({ list: envs, active: cur.active && envs.some((p) => p.id === cur.active) ? cur.active : null }));
+    a.current.setProfiles((cur) => ({ list: mergeSharedProfiles(cur.list, envs), active: cur.active && envs.some((p) => p.id === cur.active) ? cur.active : null }));
 
   /** Sincroniza el espacio abierto. `pull` = el usuario pidió actualizar. Devuelve "changed" | "same" | "failed". */
   const run = async (pull: boolean, silent = false): Promise<"changed" | "same" | "failed"> => {
@@ -114,9 +118,10 @@ export function useWorkspaceTeam(args: {
         if (!doc) return false;
         const p = parseWsPayload(doc.json);
         if (!p) throw new Error(t("El espacio compartido no es válido."));
-        const cols = ensureIds(p.collections);
-        const vs = team.vars && p.vars ? p.vars : null;
-        const es = team.vars && p.envs ? p.envs : null;
+        // Lo que llega trae solo valores iniciales: cada persona conserva su valor actual.
+        const cols = mergeSharedCollections(collections, ensureIds(p.collections));
+        const vs = team.vars && p.vars ? mergeShared(vars, p.vars) : null;
+        const es = team.vars && p.envs ? mergeSharedProfiles(profiles.list, p.envs) : null;
         setCollections(cols);
         if (vs) setVars(vs);
         if (es) takeEnvs(es);
@@ -221,9 +226,9 @@ export function useWorkspaceTeam(args: {
         if (!doc) return;
         const p = parseWsPayload(doc.json);
         if (!p) throw new Error(t("El espacio compartido no es válido."));
-        const cols = ensureIds(p.collections);
-        const vs = ws.team.vars && p.vars ? p.vars : null;
-        const es = ws.team.vars && p.envs ? p.envs : null;
+        const cols = mergeSharedCollections(a.current.collections, ensureIds(p.collections));
+        const vs = ws.team.vars && p.vars ? mergeShared(a.current.vars, p.vars) : null;
+        const es = ws.team.vars && p.envs ? mergeSharedProfiles(a.current.profiles.list, p.envs) : null;
         a.current.setCollections(cols);
         if (vs) a.current.setVars(vs);
         if (es) takeEnvs(es);

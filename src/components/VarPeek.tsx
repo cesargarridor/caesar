@@ -35,7 +35,9 @@ export function variableAt(text: string, caret: number): string | null {
 const same = (v: KV, key: string) => v.key.trim() === key;
 /** Guardar desde aquí deja la variable activada: si estaba desactivada, el valor nuevo no se usaría al enviar. */
 const upsert = (list: KV[], key: string, value: string): KV[] =>
-  list.some((v) => same(v, key)) ? list.map((v) => (same(v, key) ? { ...v, value, enabled: true } : v)) : [...list, { key, value, enabled: true }];
+  list.some((v) => same(v, key))
+    ? list.map((v) => (same(v, key) ? { ...v, initial: v.initial ?? v.value, value, enabled: true } : v))
+    : [...list, { key, value, initial: value, enabled: true }];
 /** La que se usa al enviar: la activada; si no hay, la primera aunque esté desactivada. */
 const pick = (list: KV[] | null | undefined, key: string) => list?.find((v) => same(v, key) && v.enabled) ?? null;
 const has = (list: KV[] | null | undefined, key: string) => !!list?.some((v) => same(v, key));

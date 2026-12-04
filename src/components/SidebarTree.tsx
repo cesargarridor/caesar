@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import DelayTip from "./DelayTip";
-import { Braces, Check, ChevronDown, Download, ChevronRight, Copy, FilePlus2, Folder, Play, Plug, Server, FolderOpen, FolderInput, FolderPlus, Library, Lock, MoreHorizontal, Pencil, Plus, RefreshCw, Share2, SlidersHorizontal, Trash2, Users } from "lucide-react";
+import { Braces, Check, ChevronDown, Download, ChevronRight, Copy, FilePlus2, Folder, Play, Plug, Server, FolderOpen, FolderInput, FolderPlus, Library, Lock, MoreHorizontal, Pencil, Plus, RefreshCw, Share2, SlidersHorizontal, Trash2, Users, FileCode2 } from "lucide-react";
 import type { RequestNode, TreeNode } from "../types";
 import { t } from "../lib/i18n";
 import { useAccount } from "../lib/account";
@@ -53,7 +53,7 @@ export interface TreeActions {
   onToggleOpen: (uid?: string) => void;
   onOpenFolder: (uid?: string) => void;
   /** Abre el editor de variables y autorización de la colección (carpeta raíz). */
-  onCollSettings: (path: string) => void;
+  onCollSettings: (path: string, tab?: "vars" | "auth" | "scripts") => void;
   /** Abre Ajustes en la sección de cuenta (función que requiere Pro). */
   onGoPro: () => void;
   /** Abre el selector «Mover a…» para el elemento (carpeta o petición, no colecciones). */
@@ -248,6 +248,7 @@ export default function SidebarTree(props: Props) {
         { label: t("Clonar"), icon: <Copy size={14} />, onClick: () => props.onClone(path) },
         ...(depth > 0 ? [{ label: t("Mover a…"), icon: <FolderInput size={14} />, onClick: () => props.onMoveTo(path) }] : []),
         ...(depth === 0 ? [{ label: t("Variables y autorización de la colección"), icon: <SlidersHorizontal size={14} />, onClick: () => props.onCollSettings(path) }] : []),
+        ...(depth === 0 ? [{ label: t("Scripts de la colección"), icon: <FileCode2 size={14} />, onClick: () => props.onCollSettings(path, "scripts") }] : []),
         { label: t("Servidor Mock (gratis)"), icon: <Server size={14} />, onClick: () => props.onMock(path) },
         ...(depth === 0
           ? [

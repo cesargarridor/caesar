@@ -133,11 +133,17 @@ function pmRequest(n: RequestNode) {
   };
 }
 
+/** Eventos de Postman (pre-request y test) a partir de los scripts. */
+function pmEvents(prerequest?: string, tests?: string): unknown[] | undefined {
+  const ev: unknown[] = [];
+  if (prerequest?.trim()) ev.push({ listen: "prerequest", script: { type: "text/javascript", exec: prerequest.split("\n") } });
+  if (tests?.trim()) ev.push({ listen: "test", script: { type: "text/javascript", exec: tests.split("\n") } });
+  return ev.length ? ev : undefined;
+}
+
 function pmItem(n: TreeNode): unknown {
   if (n.type === "folder") return { name: n.name, item: n.children.map(pmItem) };
-  const event = n.tests?.trim()
-    ? [{ listen: "test", script: { type: "text/javascript", exec: n.tests.split("\n") } }]
-    : undefined;
+  const event = pmEvents(n.prerequest, n.tests);
   return { name: n.name, ...(event ? { event } : {}), request: pmRequest(n), response: [] };
 }
 
@@ -153,7 +159,9 @@ export function exportCollection(root: TreeNode, globals: KV[]): string {
       schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     },
     item: children.map(pmItem),
-    variable: vars.filter((v) => v.key).map((v) => ({ key: v.key, value: v.value, ...(v.secret ? { type: "secret" } : {}), ...(v.enabled ? {} : { disabled: true }) })),
+    ...(root.type === "folder" && pmEvents(root.prerequest, root.tests) ? { event: pmEvents(root.prerequest, root.tests) } : {}),
+    // Se exporta el valor inicial (el actual es de cada uno, como en Postman).
+    variable: vars.filter((v) => v.key).map((v) => ({ key: v.key, value: v.initial ?? v.value, ...(v.secret ? { type: "secret" } : {}), ...(v.enabled ? {} : { disabled: true }) })),
   };
   return JSON.stringify(doc, null, 2);
 }

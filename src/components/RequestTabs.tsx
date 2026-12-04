@@ -2,9 +2,8 @@ import { useState } from "react";
 import KVEditor from "./KVEditor";
 import AuthEditor from "./AuthEditor";
 import BodyEditor from "./BodyEditor";
-import JsonEditor from "./JsonEditor";
+import ScriptsEditor from "./ScriptsEditor";
 import type { AuthData, KV, RequestState } from "../types";
-import { t } from "../lib/i18n";
 
 type Tab = "params" | "auth" | "body" | "tests" | "headers";
 
@@ -29,8 +28,6 @@ const COMMON_HEADERS = [
 const TAB_KEY = "caesar.reqTab";
 const VALID: Tab[] = ["params", "auth", "body", "tests", "headers"];
 
-const TESTS_EXAMPLE = `var jsonData = JSON.parse(responseBody);
-pm.globals.set("token_id", jsonData.access_token);`;
 // Cada pestaña recuerda su subpestaña; `lastTab` solo es el valor inicial de una pestaña nueva (el componente se remonta por pestaña).
 let lastTab: Tab = (() => {
   try {
@@ -74,7 +71,7 @@ export default function RequestTabs({ req, patch, inherited, vars, onAi, tabId }
     { id: "params", label: "Params", badge: count(req.params) ? String(count(req.params)) : undefined },
     { id: "auth", label: "Authorization", badge: req.auth.type !== "none" ? "•" : undefined },
     { id: "body", label: "Body", badge: req.body.mode !== "none" ? "•" : undefined },
-    { id: "tests", label: "Scripts", badge: req.tests?.trim() ? "•" : undefined },
+    { id: "tests", label: "Scripts", badge: req.tests?.trim() || req.prerequest?.trim() ? "•" : undefined },
     { id: "headers", label: "Headers", badge: count(req.headers) ? String(count(req.headers)) : undefined },
   ];
 
@@ -105,28 +102,12 @@ export default function RequestTabs({ req, patch, inherited, vars, onAi, tabId }
         {tab === "auth" && <AuthEditor auth={req.auth} onChange={(auth) => patch({ auth })} inherited={inherited} />}
         {tab === "body" && <BodyEditor body={req.body} onChange={(body) => patch({ body })} req={req} vars={vars} inherited={inherited} onMethod={(method) => patch({ method })} onAi={onAi} />}
         {tab === "tests" && (
-          <div className="flex h-full min-h-64 flex-col gap-2">
-            <p className="text-xs text-slate">
-              {t("Se ejecuta tras recibir la respuesta:")} <code className="text-silver">pm.environment.set</code>,{" "}
-              <code className="text-silver">pm.collectionVariables.set</code>, <code className="text-silver">pm.globals.set</code>,{" "}
-              <code className="text-silver">pm.response.json()</code>,{" "}
-              <code className="text-silver">pm.test / pm.expect</code>. {t("Las variables se guardan en el panel Variables y se usan como")}{" "}
-              <code className="text-silver">{t("{{nombre}}")}</code>.
-            </p>
-            <JsonEditor
-              value={req.tests ?? ""}
-              onChange={(tests) => patch({ tests })}
-              highlight={false}
-              autoClose={`{}[]()""''\`\``}
-              placeholder={TESTS_EXAMPLE}
-              className="min-h-48 flex-1"
-            />
-            {!req.tests?.trim() && (
-              <button onClick={() => patch({ tests: TESTS_EXAMPLE })} className="self-start text-xs text-silver hover:text-mist">
-                {t("Insertar ejemplo: guardar el access_token en una variable")}
-              </button>
-            )}
-          </div>
+          <ScriptsEditor
+            prerequest={req.prerequest ?? ""}
+            tests={req.tests ?? ""}
+            onPrerequest={(prerequest) => patch({ prerequest })}
+            onTests={(tests) => patch({ tests })}
+          />
         )}
         {tab === "headers" && (
           <KVEditor rows={req.headers} onChange={(headers) => patch({ headers })} suggestions={COMMON_HEADERS} />

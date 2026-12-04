@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { teamPull, teamPush } from "../api";
 import { t } from "./i18n";
-import type { TreeNode } from "../types";
+import type { KV, TreeNode } from "../types";
+import { mergeShared, sharedVars } from "./vars";
 
 /** Código en su forma canónica (sin guiones ni espacios, en mayúsculas), para comparar. */
 export const normCode = (c: string) => c.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 
 /** JSON de una colección SIN la marca de equipo: es lo que se comparte. */
+/** JSON de una colección de equipo: sin la marca de equipo y con las variables solo con su valor INICIAL (el actual es de cada persona). */
 export function teamJson(n: TreeNode): string {
   const { team: _team, ...rest } = n as TreeNode & { team?: unknown };
   void _team;
+  if (rest.type === "folder" && rest.variables) (rest as { variables?: KV[] }).variables = sharedVars(rest.variables);
   return JSON.stringify(rest);
 }
 
@@ -69,7 +72,10 @@ export function useTeamSync(
       return;
     }
     if (root.type !== "folder") return;
-    const h = hashJson(JSON.stringify(root));
+    // Cada persona conserva su valor actual de las variables de la colección.
+    const mine = ref.current.find((n) => teamOf(n)?.code === code);
+    if (mine?.type === "folder" && mine.variables && root.variables) root = { ...root, variables: mergeShared(mine.variables, root.variables) };
+    const h = hashJson(teamJson(root));
     synced.current.set(code, h);
     setCollections((cur) =>
       cur.map((n) => (teamOf(n)?.code === code ? ({ ...root, team: { code, owner, seen: updatedAt, h } } as TreeNode) : n)),

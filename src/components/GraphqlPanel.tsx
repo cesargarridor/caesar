@@ -4,7 +4,7 @@ import KVEditor from "./KVEditor";
 import AuthEditor from "./AuthEditor";
 import VarInput from "./VarInput";
 import GraphqlEditor from "./GraphqlEditor";
-import JsonEditor from "./JsonEditor";
+import ScriptsEditor from "./ScriptsEditor";
 import KindSelect from "./KindSelect";
 import type { AuthData, KV, RequestKind, RequestState, Settings } from "../types";
 import { applyUrlEdit, buildUrl } from "../lib/url";
@@ -39,9 +39,6 @@ const COMMON_HEADERS = [
   "Accept", "Accept-Encoding", "Accept-Language", "Authorization", "Cache-Control", "Content-Type",
   "Cookie", "Origin", "Referer", "User-Agent", "X-Requested-With", "X-API-Key", "Apollo-Require-Preflight",
 ];
-
-const TESTS_EXAMPLE = `var jsonData = JSON.parse(responseBody);
-pm.globals.set("user_id", jsonData.data.user.id);`;
 
 const ghost =
   "flex items-center gap-1.5 rounded-[10px] px-3 py-2 text-xs font-semibold uppercase tracking-[0.025em] text-slate hover:bg-fg/10 hover:text-mist";
@@ -204,7 +201,7 @@ export default function GraphqlPanel({
     { id: "schema", label: "Schema", badge: schema ? String(countTypes(schema)) : undefined },
     { id: "auth", label: "Authorization", badge: req.auth.type !== "none" ? "•" : undefined },
     { id: "headers", label: "Headers", badge: count(req.headers) ? String(count(req.headers)) : undefined },
-    { id: "scripts", label: "Scripts", badge: req.tests?.trim() ? "•" : undefined },
+    { id: "scripts", label: "Scripts", badge: req.tests?.trim() || req.prerequest?.trim() ? "•" : undefined },
     { id: "settings", label: "Settings" },
   ];
 
@@ -482,28 +479,12 @@ export default function GraphqlPanel({
           )}
 
           {sub === "scripts" && (
-            <div className="flex h-full min-h-64 flex-col gap-2">
-              <p className="text-xs text-slate">
-                {t("Se ejecuta tras recibir la respuesta:")} <code className="text-silver">pm.environment.set</code>,{" "}
-                <code className="text-silver">pm.collectionVariables.set</code>, <code className="text-silver">pm.globals.set</code>,{" "}
-                <code className="text-silver">pm.response.json()</code>,{" "}
-                <code className="text-silver">pm.test / pm.expect</code>. {t("Las variables se guardan en el panel Variables y se usan como")}{" "}
-                <code className="text-silver">{t("{{nombre}}")}</code>.
-              </p>
-              <JsonEditor
-                value={req.tests ?? ""}
-                onChange={(tests) => patch({ tests })}
-                highlight={false}
-                autoClose={`{}[]()""''\`\``}
-                placeholder={TESTS_EXAMPLE}
-                className="min-h-48 flex-1"
-              />
-              {!req.tests?.trim() && (
-                <button onClick={() => patch({ tests: TESTS_EXAMPLE })} className="self-start text-xs text-silver hover:text-mist">
-                  {t("Insertar ejemplo: guardar un campo de data en una variable")}
-                </button>
-              )}
-            </div>
+            <ScriptsEditor
+              prerequest={req.prerequest ?? ""}
+              tests={req.tests ?? ""}
+              onPrerequest={(prerequest) => patch({ prerequest })}
+              onTests={(tests) => patch({ tests })}
+            />
           )}
 
           {sub === "settings" && (

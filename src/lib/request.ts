@@ -131,6 +131,7 @@ export function requestFromNode(n: RequestNode): RequestState {
     },
     settings: defaultSettings(),
     tests: n.tests ?? "",
+    prerequest: n.prerequest ?? "",
     ...(n.kind === "ws" ? { kind: "ws" as const, ws: normWsConfig(n.ws) } : isGql ? { kind: "gql" as const } : {}),
   };
 }

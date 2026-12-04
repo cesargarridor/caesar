@@ -3,16 +3,18 @@ import { Globe, KeyRound, Layers, Library, ListChecks, X } from "lucide-react";
 import VarTable from "./VarTable";
 import ProfilesPanel from "./ProfilesPanel";
 import AuthEditor from "./AuthEditor";
+import ScriptsEditor from "./ScriptsEditor";
 import type { AuthData, KV, ProfilesState } from "../types";
 import { t } from "../lib/i18n";
 import { resolveVars, type VarScope } from "../lib/vars";
 
 export type VarsSection = "globals" | "profiles" | "collection" | "resolved";
+export type CollTab = "vars" | "auth" | "scripts";
 
 interface Props {
   section: VarsSection;
   /** Pestaña inicial de la colección. */
-  collTab?: "vars" | "auth";
+  collTab?: CollTab;
   vars: KV[];
   onVars: (v: KV[]) => void;
   profiles: ProfilesState;
@@ -23,15 +25,18 @@ interface Props {
   onCollVars: (v: KV[]) => void;
   collAuth: AuthData | null;
   onCollAuth: (a: AuthData) => void;
+  /** Scripts de la colección (pre-request y post-response). */
+  collScripts: { prerequest: string; tests: string } | null;
+  onCollScripts: (s: { prerequest?: string; tests?: string }) => void;
   onClose: () => void;
 }
 
 const SCOPE_LABEL: Record<VarScope, string> = { global: "Global", collection: "De la colección", profile: "Perfil" };
 
 /** Editor grande (como las pestañas Globals / Environments / Collection de Postman) para variables, perfiles y autorización de colección. */
-export default function VarsDialog({ section, collTab = "vars", vars, onVars, profiles, onProfiles, collName, collVars, onCollVars, collAuth, onCollAuth, onClose }: Props) {
+export default function VarsDialog({ section, collTab = "vars", vars, onVars, profiles, onProfiles, collName, collVars, onCollVars, collAuth, onCollAuth, collScripts, onCollScripts, onClose }: Props) {
   const [sec, setSec] = useState<VarsSection>(section);
-  const [tab, setTab] = useState<"vars" | "auth">(collTab);
+  const [tab, setTab] = useState<CollTab>(collTab);
   const active = profiles.list.find((p) => p.id === profiles.active) ?? null;
   const resolved = useMemo(() => resolveVars(vars, collVars, active?.vars ?? []), [vars, collVars, active]);
 
@@ -90,7 +95,7 @@ export default function VarsDialog({ section, collTab = "vars", vars, onVars, pr
                 <div className="space-y-3">
                   <p className="eyebrow truncate" title={collName}>{collName}</p>
                   <div role="tablist" className="flex gap-1 border-b border-fg/10">
-                    {([["vars", t("Variables")], ["auth", t("Autorización")]] as const).map(([id, label]) => (
+                    {([["vars", t("Variables")], ["auth", t("Autorización")], ["scripts", "Scripts"]] as const).map(([id, label]) => (
                       <button
                         key={id}
                         role="tab"
@@ -108,11 +113,21 @@ export default function VarsDialog({ section, collTab = "vars", vars, onVars, pr
                       <p className="text-xs text-slate">{t("Variables de esta colección. Pisan a las globales; el perfil activo pisa a estas.")}</p>
                       <VarTable rows={collVars} onChange={onCollVars} />
                     </>
-                  ) : (
+                  ) : tab === "auth" ? (
                     <>
                       <p className="text-xs text-slate">{t("Las peticiones con «Inherit» usan esta autorización.")}</p>
                       <AuthEditor auth={collAuth} onChange={onCollAuth} allowInherit={false} />
                     </>
+                  ) : (
+                    <div className="h-[28rem]">
+                      <ScriptsEditor
+                        scope="collection"
+                        prerequest={collScripts?.prerequest ?? ""}
+                        tests={collScripts?.tests ?? ""}
+                        onPrerequest={(prerequest) => onCollScripts({ prerequest })}
+                        onTests={(tests) => onCollScripts({ tests })}
+                      />
+                    </div>
                   )}
                 </div>
               ))}

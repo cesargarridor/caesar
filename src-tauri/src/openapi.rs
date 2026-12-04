@@ -327,6 +327,7 @@ pub(crate) fn convert(content: &str) -> Result<ImportedCollection, String> {
                 body: body_for(&root, op, &params),
                 auth: auth_for(&root, op, &mut vars),
                 tests: String::new(),
+                prerequest: String::new(),
             };
             let tag = op.get("tags").and_then(Value::as_array).and_then(|t| t.first()).and_then(Value::as_str).map(str::to_string);
             any_tag |= tag.is_some();
@@ -346,7 +347,7 @@ pub(crate) fn convert(content: &str) -> Result<ImportedCollection, String> {
         groups.into_iter().flat_map(|(_, v)| v).collect()
     };
     let title = root.pointer("/info/title").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).unwrap_or("API OpenAPI");
-    Ok(ImportedCollection { root: TreeNode::Folder { name: title.chars().take(120).collect(), children }, variables: vars })
+    Ok(ImportedCollection { root: TreeNode::Folder { name: title.chars().take(120).collect(), children }, variables: vars, prerequest: String::new(), tests: String::new() })
 }
 
 /// Convierte el texto de un OpenAPI/Swagger (JSON) en una colección. Errores en español, nunca un panic.

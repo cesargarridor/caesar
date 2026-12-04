@@ -31,7 +31,7 @@ import { disposeWs, wsStatusOf } from "./lib/wsStore";
 import { sendDraft, startWs } from "./lib/wsRequest";
 import VarPicker from "./components/VarPicker";
 import VarPeek from "./components/VarPeek";
-import VarsDialog, { type VarsSection } from "./components/VarsDialog";
+import VarsDialog, { type CollTab, type VarsSection } from "./components/VarsDialog";
 import { NewCollectionDialog, ShareDialog, ShareWorkspaceDialog, TeamInfoDialog } from "./components/TeamDialogs";
 import { hashJson, normCode, teamJson, useTeamSync } from "./lib/useTeamSync";
 import { hasTeamCollections, parseWsPayload, useWorkspaceTeam, wsPayloadJson } from "./lib/useWorkspaceTeam";
@@ -59,6 +59,7 @@ import { buildExecuteArgs, normAuth, requestFromNode, resolveInherit, varMap } f
 import { signRequest, SIGNED_TYPES } from "./lib/authSign";
 import { applyUrlEdit, buildUrl } from "./lib/url";
 import { exportCollection } from "./lib/collectionExport";
+import { runRequestFlow, makeScopes } from "./lib/runFlow";
 import { applyVarChanges, collectNestedVars, foldNestedVars, importSummary, mergeGlobals, profileFromEnv, routeScriptVars, type ImportCounts } from "./lib/vars";
 import { detectAndParse, exportExt, exportFileName, exportHar, exportYaml, type ExportFormat } from "./lib/interchange";
 import {
@@ -69,7 +70,7 @@ import {
 import { AlertCircle, CheckCircle2 } from "lucide-react";
 import { ConflictBanner } from "./components/ConflictBanner";
 import ConflictDiffModal from "./components/ConflictDiffModal";
-import { runScript, type ScriptResult } from "./lib/script";
+import type { ScriptResult } from "./lib/script";
 import { installFindShortcut, triggerFind } from "./lib/find";
 import { allCommands, getCombos, getToolbar, installKeymap, prettyCombo, stepsOf } from "./lib/keymap";
 import { activeAfterClose, dirtyIds, idsToClose, type CloseMode } from "./lib/tabs";
@@ -311,7 +312,7 @@ export default function App() {
   }, []);
   const [manageTick, setManageTick] = useState(0);
   /** Editor grande de variables / perfiles / colección (null = cerrado). collIdx = colección elegida (por defecto la de la pestaña activa). */
-  const [varsDlg, setVarsDlg] = useState<null | { section: VarsSection; collIdx?: number; collTab?: "vars" | "auth" }>(null);
+  const [varsDlg, setVarsDlg] = useState<null | { section: VarsSection; collIdx?: number; collTab?: CollTab }>(null);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   /** Selector «¿Dónde quieres guardar?» para una petición huérfana (sin colección). `close`: cerrar la pestaña al guardar. */
   const [saveDlg, setSaveDlg] = useState<null | { tabId: string; close: boolean }>(null);
@@ -668,7 +669,8 @@ export default function App() {
               /* el JSON ya lo validó Rust */
             }
           }
-          const root: TreeNode = imported.root.type === "folder" ? { ...imported.root, variables } : imported.root;
+          const scripts = { ...(imported.prerequest?.trim() ? { prerequest: imported.prerequest } : {}), ...(imported.tests?.trim() ? { tests: imported.tests } : {}) };
+          const root: TreeNode = imported.root.type === "folder" ? { ...imported.root, variables, ...scripts } : imported.root;
           roots.push(ensureIds([root])[0]);
           counts.collections++;
           // Subentornos (Insomnia) → perfiles nuevos, sin activar.
@@ -1144,42 +1146,47 @@ export default function App() {
     setResults((r) => ({ ...r, [id]: { response: null, error: null } }));
     setSteps(freshSteps());
     try {
-      const base = buildExecuteArgs({ ...req, auth: effAuth }, effVars);
-      // Digest, NTLM, OAuth, AWS… se firman o negocian justo antes de enviar.
-      const args = SIGNED_TYPES.includes(effAuth.type) ? await signRequest(effAuth, base, effVars, executeRequest) : base;
-      const response = await executeRequest(args);
+      // Como Postman: pre-request (colección → petición) → envío → tests (colección → petición).
+      const flow = await runRequestFlow({
+        req,
+        auth: effAuth,
+        name: active.name,
+        collection: rootNode && rootNode.type === "folder" ? { prerequest: rootNode.prerequest, tests: rootNode.tests } : null,
+        scopes: makeScopes(vars, rootIdx !== null ? collVars : null, activeProfile ? profVars : null),
+        envName: activeProfile?.name,
+        exec: executeRequest,
+        // Digest, NTLM, OAuth, AWS… se firman o negocian justo antes de enviar.
+        sign: (auth, base, vs) => (SIGNED_TYPES.includes(auth.type) ? signRequest(auth, base, vs, executeRequest) : Promise.resolve(base)),
+      });
+      // pm.environment → perfil activo, pm.collectionVariables → colección, pm.globals → globales (pm.variables no se guarda).
+      if (flow.changes.length) {
+        const routed = routeScriptVars({ globals: vars, coll: rootIdx !== null ? collVars : null, prof: activeProfile ? profVars : null }, flow.changes);
+        if (routed.globals.length) setVars((cur) => applyVarChanges(cur, routed.globals));
+        if (routed.prof.length && activeProfile) {
+          const pid = activeProfile.id;
+          setProfiles((p) => ({ ...p, list: p.list.map((x) => (x.id === pid ? { ...x, vars: applyVarChanges(x.vars, routed.prof) } : x)) }));
+        }
+        if (routed.coll.length && rootIdx !== null) {
+          setCollections((c) =>
+            updateAt(c, String(rootIdx), (n) => (n.type === "folder" ? { ...n, variables: applyVarChanges(n.variables ?? [], routed.coll) } : n)),
+          );
+        }
+      }
+      const script = flow.script;
+      if (flow.skipped) {
+        setResults((r) => ({ ...r, [id]: { response: null, error: t("El script pre-request canceló el envío (pm.execution.skipRequest())."), script } }));
+        return;
+      }
+      if (!flow.response) {
+        setResults((r) => ({ ...r, [id]: { response: null, error: flow.error ?? t("Error desconocido"), script } }));
+        return;
+      }
+      const response = flow.response;
       // Historial local: solo las pestañas sueltas (las que no son de una colección).
       if (!active.path) {
         historyAdd({ id: newId(), at: Date.now(), method: req.method, url: req.url, status: response.status, req })
           .then(() => window.dispatchEvent(new Event(HISTORY_EVENT)))
           .catch(() => {});
-      }
-      // Tests / automatizaciones post-respuesta (intérprete propio, sin eval ni red).
-      let script: ScriptResult | null = null;
-      if (req.tests?.trim()) {
-        const working = varMap(effVars);
-        script = runScript(req.tests, {
-          body: response.body,
-          status: response.status,
-          statusText: response.statusText,
-          timeMs: response.timeMs,
-          headers: response.headers,
-          vars: working,
-        });
-        if (script.changes.length) {
-          // pm.environment → perfil activo, pm.collectionVariables → colección, pm.globals → globales; pm.variables → donde ya exista.
-          const routed = routeScriptVars({ globals: vars, coll: rootIdx !== null ? collVars : null, prof: activeProfile ? profVars : null }, script.changes);
-          if (routed.globals.length) setVars((cur) => applyVarChanges(cur, routed.globals));
-          if (routed.prof.length && activeProfile) {
-            const pid = activeProfile.id;
-            setProfiles((p) => ({ ...p, list: p.list.map((x) => (x.id === pid ? { ...x, vars: applyVarChanges(x.vars, routed.prof) } : x)) }));
-          }
-          if (routed.coll.length && rootIdx !== null) {
-            setCollections((c) =>
-              updateAt(c, String(rootIdx), (n) => (n.type === "folder" ? { ...n, variables: applyVarChanges(n.variables ?? [], routed.coll) } : n)),
-            );
-          }
-        }
       }
       setResults((r) => ({ ...r, [id]: { response, error: null, script } }));
     } catch (e) {
@@ -1342,7 +1349,7 @@ export default function App() {
         onProfiles={setProfiles}
         manageProfilesTick={manageTick}
         onOpenVars={(section) => setVarsDlg({ section })}
-        onCollSettings={(path) => setVarsDlg({ section: "collection", collIdx: Number(path.split("/")[0]) })}
+        onCollSettings={(path, tab) => setVarsDlg({ section: "collection", collIdx: Number(path.split("/")[0]), collTab: tab })}
         onImport={() => void handleImport()}
         onImportOpenApi={() => void handleImport("openapi")}
         onOpenHistory={openHistory}
@@ -1403,7 +1410,22 @@ export default function App() {
             folder={runnerNode}
             path={runnerPath}
             collections={collections}
-            baseVars={[...vars, ...(runnerRoot && runnerRoot.type === "folder" ? runnerRoot.variables ?? [] : []), ...profVars]}
+            globals={vars}
+            collVars={runnerRoot && runnerRoot.type === "folder" ? runnerRoot.variables ?? [] : null}
+            profVars={activeProfile ? profVars : null}
+            envName={activeProfile?.name}
+            collection={runnerRoot && runnerRoot.type === "folder" ? { prerequest: runnerRoot.prerequest, tests: runnerRoot.tests } : null}
+            onChanges={(changes) => {
+              const ri = Number(runnerPath.split("/")[0]);
+              const routed = routeScriptVars({ globals: vars, coll: runnerRoot && runnerRoot.type === "folder" ? runnerRoot.variables ?? [] : null, prof: activeProfile ? profVars : null }, changes);
+              if (routed.globals.length) setVars((cur) => applyVarChanges(cur, routed.globals));
+              if (routed.prof.length && activeProfile) {
+                const pid = activeProfile.id;
+                setProfiles((p) => ({ ...p, list: p.list.map((x) => (x.id === pid ? { ...x, vars: applyVarChanges(x.vars, routed.prof) } : x)) }));
+              }
+              if (routed.coll.length)
+                setCollections((c) => updateAt(c, String(ri), (n) => (n.type === "folder" ? { ...n, variables: applyVarChanges(n.variables ?? [], routed.coll) } : n)));
+            }}
             onClose={() => setRunnerPath(null)}
           />
         )}
@@ -1701,6 +1723,8 @@ export default function App() {
               onCollVars={(v) => ci != null && setCollections((c) => updateAt(c, String(ci), (n) => (n.type === "folder" ? { ...n, variables: v, updatedAt: Date.now() } : n)))}
               collAuth={folder ? normAuth(folder.auth ?? { type: "none" }) : null}
               onCollAuth={(a) => ci != null && setCollections((c) => updateAt(c, String(ci), (n) => (n.type === "folder" ? { ...n, auth: a, updatedAt: Date.now() } : n)))}
+              collScripts={folder ? { prerequest: folder.prerequest ?? "", tests: folder.tests ?? "" } : null}
+              onCollScripts={(sc) => ci != null && setCollections((c) => updateAt(c, String(ci), (n) => (n.type === "folder" ? { ...n, ...sc, updatedAt: Date.now() } : n)))}
               onClose={() => setVarsDlg(null)}
             />
           );

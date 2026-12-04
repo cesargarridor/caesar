@@ -4,29 +4,78 @@
  * Sin red, sin DOM, sin acceso a globals del navegador: solo la API pm. que se le inyecta.
  */
 
-import type { ScriptScope, ScriptVarChange } from "./vars.ts";
+import { substitute, type ScriptScope, type ScriptVarChange } from "./vars.ts";
 
 // ───────────────────────────── Tipos públicos ─────────────────────────────
 
-export interface ScriptContext {
+export interface ScriptResponse {
   body: string;
   status: number;
   statusText: string;
   timeMs: number;
   headers: [string, string][];
-  /** Copia de trabajo de las variables (clave -> valor). */
-  vars: Map<string, string>;
+}
+
+/** Petición que ve (y en pre-request puede cambiar) el script con `pm.request`. `url` es la URL completa, con query. */
+export interface ScriptRequest {
+  name?: string;
+  method: string;
+  url: string;
+  headers: { key: string; value: string; enabled: boolean }[];
+  body?: { mode: string; raw: string };
+}
+
+/**
+ * Valores de cada ámbito (solo variables activadas, con su valor actual). Los scripts los leen y escriben aquí;
+ * los cambios también quedan en `changes` para guardarlos. `null` = ese ámbito no existe (sin perfil activo, o petición fuera de una colección).
+ */
+export interface ScriptScopes {
+  globals: Map<string, string>;
+  collection: Map<string, string> | null;
+  environment: Map<string, string> | null;
+  /** pm.variables: temporales, solo para esta petición (pre-request, envío y tests) o esta ejecución del runner. */
+  local: Map<string, string>;
+  /** Fila de datos del runner (CSV): pm.iterationData. */
+  data: Map<string, string>;
+}
+
+/** Petición que lanza pm.sendRequest (la ejecuta quien llama al script). */
+export interface ScriptSendArgs {
+  method: string;
+  url: string;
+  headers: [string, string][];
+  body: { mode: "none" | "raw" | "urlencoded" | "formdata"; raw: string; urlencoded: [string, string][]; formdata: [string, string][] };
+}
+
+export interface ScriptContext extends Partial<ScriptResponse> {
+  /** "prerequest" antes de enviar; "test" (por defecto) tras la respuesta. */
+  event?: "prerequest" | "test";
+  /** Variables por ámbito (lo normal). */
+  scopes?: ScriptScopes;
+  /** Compatibilidad: una sola tabla de variables (hace de pm.variables). */
+  vars?: Map<string, string>;
+  request?: ScriptRequest;
+  /** Nombre del perfil activo (pm.environment.name). */
+  envName?: string;
+  iteration?: number;
+  iterationCount?: number;
+  /** Ejecuta una petición de pm.sendRequest. Sin esto, pm.sendRequest da error. */
+  sendRequest?: (args: ScriptSendArgs) => Promise<ScriptResponse>;
 }
 
 export interface ScriptResult {
-  /** Variables creadas/modificadas (última escritura por clave). */
+  /** Variables creadas/modificadas (última escritura por clave y ámbito). */
   sets: { key: string; value: string; scope?: ScriptScope }[];
   unsets: string[];
-  /** Todas las escrituras y borrados en orden, con el ámbito pedido (pm.environment, pm.globals…). */
+  /** Todas las escrituras y borrados en orden, con su ámbito (pm.environment, pm.globals…). */
   changes: ScriptVarChange[];
   logs: string[];
   tests: { name: string; ok: boolean; error?: string }[];
   errors: string[];
+  /** pm.execution.skipRequest() en pre-request: no se envía la petición. */
+  skip?: boolean;
+  /** pm.execution.setNextRequest / postman.setNextRequest (runner). undefined = seguir en orden; null = parar. */
+  nextRequest?: string | null;
 }
 
 // ───────────────────────────── Tokenizador ─────────────────────────────
@@ -548,7 +597,10 @@ export const toDisplay = (v: V): string => {
   if (typeof v === "string") return v;
   if (v === undefined) return "undefined";
   if (v instanceof Closure || v instanceof Native) return "[Function]";
-  if (v instanceof Host) return "[Object]";
+  if (v instanceof Host) {
+    const ts = v.props.toString;
+    return ts instanceof Native ? String(ts.fn([])) : "[Object]";
+  }
   try {
     return JSON.stringify(v, null, 2) ?? String(v);
   } catch {
@@ -576,9 +628,38 @@ const MAX_STR = 1_000_000;
 /** Profundidad máxima de llamadas anidadas a funciones del script. */
 const MAX_DEPTH = 200;
 
+/** Ejecuta un script sin red (pm.sendRequest no llama a su callback). */
 export function runScript(source: string, ctx: ScriptContext): ScriptResult {
+  return start(source, ctx).res;
+}
+
+/** Ejecuta un script y, después, las peticiones de pm.sendRequest con sus callbacks (en orden). */
+export async function runScriptAsync(source: string, ctx: ScriptContext): Promise<ScriptResult> {
+  const r = start(source, ctx);
+  await r.drain();
+  return r.res;
+}
+
+/** Como mucho estas pm.sendRequest por script (corta bucles). */
+const MAX_SEND = 25;
+
+function start(source: string, ctx: ScriptContext): { res: ScriptResult; drain: () => Promise<void> } {
   const res: ScriptResult = { sets: [], unsets: [], changes: [], logs: [], tests: [], errors: [] };
-  if (!source.trim()) return res;
+  const noop = { res, drain: async () => {} };
+  if (!source.trim()) return noop;
+  const event = ctx.event ?? "test";
+  const scopes: ScriptScopes = ctx.scopes ?? { globals: new Map(), collection: null, environment: null, local: ctx.vars ?? new Map(), data: new Map() };
+  const scopeMap = (sc: ScriptScope): Map<string, string> | null =>
+    sc === "globals" ? scopes.globals : sc === "collection" ? scopes.collection : sc === "environment" ? scopes.environment : scopes.local;
+  /** Valor con la precedencia de Postman: local > datos > entorno > colección > globales. */
+  const resolve = (k: string): string | undefined =>
+    scopes.local.get(k) ?? scopes.data.get(k) ?? scopes.environment?.get(k) ?? scopes.collection?.get(k) ?? scopes.globals.get(k);
+  const merged = () => {
+    const m = new Map<string, string>();
+    for (const l of [scopes.globals, scopes.collection, scopes.environment, scopes.data, scopes.local]) if (l) for (const [k, v] of l) m.set(k, v);
+    return m;
+  };
+  const queue: { args: ScriptSendArgs; cb: V }[] = [];
 
   let steps = 0;
   const num = (v: V) => Number(v);
@@ -586,46 +667,252 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
   const toVarString = (v: V): string =>
     typeof v === "string" ? v : v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
 
-  const setVar = (k: V, v: V, scope: ScriptScope = "auto") => {
+  const SCOPE_NAME: Record<ScriptScope, string> = { local: "pm.variables", environment: "pm.environment", globals: "pm.globals", collection: "pm.collectionVariables" };
+  const missingScope = (scope: ScriptScope) =>
+    scope === "environment"
+      ? "no hay ningún perfil de variables activo, así que no se guarda (elige un perfil junto a «Enviar»)."
+      : "la petición no está en una colección, así que no se guarda.";
+  const setVar = (k: V, v: V, scope: ScriptScope = "local") => {
     const key = String(k);
     if (v === undefined) {
       res.errors.push(`No se guardó la variable '${key}': el valor es undefined (¿existe ese campo en la respuesta?).`);
       return;
     }
+    const map = scopeMap(scope);
+    if (!map) {
+      res.logs.push(`⚠ ${SCOPE_NAME[scope]}.set("${key}"): ${missingScope(scope)}`);
+      return;
+    }
     const value = toVarString(v);
-    ctx.vars.set(key, value);
+    map.set(key, value);
     res.changes.push({ key, value, scope });
     res.unsets = res.unsets.filter((u) => u !== key);
-    const i = res.sets.findIndex((s) => s.key === key);
+    const i = res.sets.findIndex((x) => x.key === key && x.scope === scope);
     if (i >= 0) res.sets[i] = { key, value, scope };
     else res.sets.push({ key, value, scope });
   };
-  const unsetVar = (k: V, scope: ScriptScope = "auto") => {
+  const unsetVar = (k: V, scope: ScriptScope = "local") => {
     const key = String(k);
-    ctx.vars.delete(key);
+    const map = scopeMap(scope);
+    if (!map) return;
+    map.delete(key);
     res.changes.push({ key, scope, unset: true });
-    res.sets = res.sets.filter((s) => s.key !== key);
+    res.sets = res.sets.filter((x) => !(x.key === key && x.scope === scope));
     if (!res.unsets.includes(key)) res.unsets.push(key);
+  };
+  const clearScope = (scope: ScriptScope) => {
+    const map = scopeMap(scope);
+    if (!map) return;
+    map.clear();
+    res.changes.push({ key: "", scope, clear: true });
+    res.sets = res.sets.filter((x) => x.scope !== scope);
   };
 
   const nat = (fn: (a: V[]) => V) => new Native(fn);
-  const varApi = (scope: ScriptScope = "auto") =>
+  const replaceIn = (v: V) => substitute(toVarString(v), merged());
+  const toObj = (m: Map<string, string> | null) => Object.fromEntries([...(m ?? [])].filter(([k]) => !FORBIDDEN.has(k)));
+  /** pm.environment / pm.globals / pm.collectionVariables leen y escriben solo su ámbito; pm.variables lee de todos y escribe en local. */
+  const varApi = (scope: ScriptScope) =>
     new Host({
       set: nat(([k, v]) => { setVar(k, v, scope); return undefined; }),
-      get: nat(([k]) => ctx.vars.get(String(k))),
-      has: nat(([k]) => ctx.vars.has(String(k))),
+      get: nat(([k]) => (scope === "local" ? resolve(String(k)) : scopeMap(scope)?.get(String(k)))),
+      has: nat(([k]) => (scope === "local" ? resolve(String(k)) !== undefined : !!scopeMap(scope)?.has(String(k)))),
       unset: nat(([k]) => { unsetVar(k, scope); return undefined; }),
-      clear: nat(() => undefined),
+      clear: nat(() => { clearScope(scope); return undefined; }),
+      toObject: nat(() => (scope === "local" ? toObj(merged()) : toObj(scopeMap(scope)))),
+      replaceIn: nat(([v]) => replaceIn(v)),
+      ...(scope === "environment" ? { name: scopes.environment ? (ctx.envName ?? "") : undefined } : {}),
     });
 
-  const headerGet = (name: V) => ctx.headers.find(([k]) => k.toLowerCase() === String(name).toLowerCase())?.[1];
+  /** Respuesta (de la petición o de pm.sendRequest) como objeto pm.response. */
+  const responseOf = (r: ScriptResponse): Host => {
+    const hget = (name: V) => r.headers.find(([k]) => k.toLowerCase() === String(name).toLowerCase())?.[1];
+    const json = (): V => {
+      try {
+        return JSON.parse(r.body);
+      } catch {
+        throw new ScriptError("El body de la respuesta no es JSON válido (JSON.parse falló).");
+      }
+    };
+    const bad2xx = () => r.status < 200 || r.status >= 300;
+    const want = (ok: boolean, msg: string) => {
+      if (!ok) throw new ScriptError(msg);
+      return undefined;
+    };
+    return new Host({
+      json: nat(() => json()),
+      text: nat(() => r.body),
+      code: r.status,
+      status: r.statusText,
+      responseTime: r.timeMs,
+      responseSize: r.body.length,
+      headers: new Host({
+        get: nat(([n]) => hget(n)),
+        has: nat(([n]) => hget(n) !== undefined),
+        toObject: nat(() => Object.fromEntries(r.headers.filter(([k]) => !FORBIDDEN.has(k.toLowerCase())).map(([k, v]) => [k.toLowerCase(), v]))),
+        all: nat(() => r.headers.map(([key, value]) => ({ key, value }))),
+      }),
+      to: () =>
+        new Host({
+          have: new Host({
+            status: nat(([n]) => want(typeof n === "number" ? r.status === n : r.statusText === n, `se esperaba el status ${toDisplay(n)} pero fue ${r.status} ${r.statusText}`)),
+            header: nat(([n, v]) => {
+              const h = hget(n);
+              want(h !== undefined, `la respuesta no tiene el header '${toDisplay(n)}'`);
+              return want(v === undefined || h === String(v), `se esperaba el header '${toDisplay(n)}' = ${toDisplay(v)} pero fue ${h}`);
+            }),
+            body: nat(([b]) => want(b === undefined || r.body === String(b), "el body de la respuesta no coincide")),
+            jsonBody: nat(([k]) => {
+              const j = json();
+              return want(k === undefined || (isPlain(j) && own(j, String(k))), `el JSON de la respuesta no tiene '${toDisplay(k)}'`);
+            }),
+          }),
+          be: new Host({
+            ok: () => want(!bad2xx(), `se esperaba un status 2xx pero fue ${r.status}`),
+            success: () => want(!bad2xx(), `se esperaba un status 2xx pero fue ${r.status}`),
+            error: () => want(r.status >= 400, `se esperaba un status 4xx/5xx pero fue ${r.status}`),
+            clientError: () => want(r.status >= 400 && r.status < 500, `se esperaba un status 4xx pero fue ${r.status}`),
+            serverError: () => want(r.status >= 500, `se esperaba un status 5xx pero fue ${r.status}`),
+            notFound: () => want(r.status === 404, `se esperaba un status 404 pero fue ${r.status}`),
+            unauthorized: () => want(r.status === 401, `se esperaba un status 401 pero fue ${r.status}`),
+            forbidden: () => want(r.status === 403, `se esperaba un status 403 pero fue ${r.status}`),
+            badRequest: () => want(r.status === 400, `se esperaba un status 400 pero fue ${r.status}`),
+          }),
+        }),
+    });
+  };
+  const response: ScriptResponse | null =
+    event === "test" && ctx.status !== undefined
+      ? { body: ctx.body ?? "", status: ctx.status, statusText: ctx.statusText ?? "", timeMs: ctx.timeMs ?? 0, headers: ctx.headers ?? [] }
+      : null;
 
-  const parseBody = (): V => {
-    try {
-      return JSON.parse(ctx.body);
-    } catch {
-      throw new ScriptError("El body de la respuesta no es JSON válido (JSON.parse falló).");
+  // ── pm.request: en pre-request se puede cambiar (URL, query, método, headers, body) ──
+  const rq: ScriptRequest = ctx.request ?? { method: "GET", url: "", headers: [] };
+  const splitQ = () => {
+    const i = rq.url.indexOf("?");
+    const base = i < 0 ? rq.url : rq.url.slice(0, i);
+    const q = i < 0 ? "" : rq.url.slice(i + 1);
+    const pairs: [string, string][] = q
+      ? q.split("&").map((x) => {
+          const j = x.indexOf("=");
+          return j < 0 ? [x, ""] : [x.slice(0, j), x.slice(j + 1)];
+        })
+      : [];
+    return { base, pairs };
+  };
+  const qs = (pairs: [string, string][]) => pairs.map(([k, v]) => (v === "" ? k : `${k}=${v}`)).join("&");
+  const joinQ = (base: string, pairs: [string, string][]) => {
+    rq.url = pairs.length ? `${base}?${qs(pairs)}` : base;
+  };
+  const kvArg = (a: V, b?: V): [string, string] => {
+    if (isPlain(a)) return [toVarString(a.key), toVarString(a.value)];
+    const str = toVarString(a);
+    if (b === undefined) {
+      const sep = str.includes(":") ? ":" : str.includes("=") ? "=" : "";
+      if (sep) {
+        const i = str.indexOf(sep);
+        return [str.slice(0, i).trim(), str.slice(i + 1).trim()];
+      }
     }
+    return [str, toVarString(b ?? "")];
+  };
+  const hostOfUrl = () => splitQ().base.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0];
+  const urlHost = (): Host =>
+    new Host({
+      toString: nat(() => rq.url),
+      getHost: nat(() => hostOfUrl()),
+      getPath: nat(() => splitQ().base.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "") || "/"),
+      getQueryString: nat(() => qs(splitQ().pairs)),
+      host: () => hostOfUrl().split("."),
+      query: new Host({
+        add: nat(([a, b]) => { const { base, pairs } = splitQ(); joinQ(base, [...pairs, kvArg(a, b)]); return undefined; }),
+        upsert: nat(([a, b]) => {
+          const [k, v] = kvArg(a, b);
+          const { base, pairs } = splitQ();
+          joinQ(base, pairs.some(([x]) => x === k) ? pairs.map(([x, y]): [string, string] => [x, x === k ? v : y]) : [...pairs, [k, v]]);
+          return undefined;
+        }),
+        remove: nat(([k]) => { const { base, pairs } = splitQ(); joinQ(base, pairs.filter(([x]) => x !== toVarString(k))); return undefined; }),
+        get: nat(([k]) => splitQ().pairs.find(([x]) => x === toVarString(k))?.[1]),
+        has: nat(([k]) => splitQ().pairs.some(([x]) => x === toVarString(k))),
+        toObject: nat(() => Object.fromEntries(splitQ().pairs.filter(([k]) => !FORBIDDEN.has(k)))),
+        all: nat(() => splitQ().pairs.map(([key, value]) => ({ key, value }))),
+      }),
+    });
+  const hdr = (k: V) => rq.headers.find((h) => h.enabled && h.key.toLowerCase() === toVarString(k).toLowerCase());
+  const editable = () => {
+    if (event !== "prerequest") throw new ScriptError("pm.request solo se puede cambiar en el script pre-request");
+  };
+  const setBody = (raw: string) => {
+    rq.body = { mode: rq.body?.mode && rq.body.mode !== "none" ? rq.body.mode : "text", raw };
+  };
+  const requestHost = new Host(
+    {
+      url: () => urlHost(),
+      method: () => rq.method,
+      name: rq.name ?? "",
+      headers: new Host({
+        add: nat(([a, b]) => { editable(); const [key, value] = kvArg(a, b); rq.headers.push({ key, value, enabled: true }); return undefined; }),
+        upsert: nat(([a, b]) => {
+          editable();
+          const [key, value] = kvArg(a, b);
+          const h = hdr(key);
+          if (h) h.value = value;
+          else rq.headers.push({ key, value, enabled: true });
+          return undefined;
+        }),
+        remove: nat(([k]) => { editable(); rq.headers = rq.headers.filter((h) => h.key.toLowerCase() !== toVarString(k).toLowerCase()); return undefined; }),
+        get: nat(([k]) => hdr(k)?.value),
+        has: nat(([k]) => !!hdr(k)),
+        toObject: nat(() => Object.fromEntries(rq.headers.filter((h) => h.enabled && !FORBIDDEN.has(h.key)).map((h) => [h.key, h.value]))),
+        all: nat(() => rq.headers.filter((h) => h.enabled).map((h) => ({ key: h.key, value: h.value }))),
+      }),
+      body: () =>
+        new Host(
+          {
+            mode: rq.body?.mode ?? "none",
+            raw: rq.body?.raw ?? "",
+            toString: nat(() => rq.body?.raw ?? ""),
+            update: nat(([v]) => {
+              editable();
+              setBody(typeof v === "string" ? v : isPlain(v) && v.raw !== undefined ? toVarString(v.raw) : toVarString(v));
+              return undefined;
+            }),
+          },
+          (k, v) => {
+            editable();
+            if (k !== "raw") throw new ScriptError("Solo se puede cambiar pm.request.body.raw");
+            setBody(toVarString(v));
+          },
+        ),
+    },
+    (k, v) => {
+      editable();
+      if (k === "url") rq.url = toDisplay(v);
+      else if (k === "method") rq.method = toVarString(v).toUpperCase();
+      else throw new ScriptError(`No se puede cambiar pm.request.${k}`);
+    },
+  );
+
+  // ── pm.sendRequest(url | {url, method, header, body}, (err, res) => …) ──
+  const pairsOf = (l: V): [string, string][] =>
+    Array.isArray(l) ? l.filter(isPlain).map((x): [string, string] => [toVarString(x.key), toVarString(x.value)]) : isPlain(l) ? Object.entries(l).map(([k, v]): [string, string] => [k, toVarString(v)]) : [];
+  const sendArgs = (a: V): ScriptSendArgs => {
+    if (typeof a === "string") return { method: "GET", url: a, headers: [], body: { mode: "none", raw: "", urlencoded: [], formdata: [] } };
+    if (!isPlain(a)) throw new ScriptError("pm.sendRequest: pasa una URL o un objeto {url, method, header, body}");
+    const b = isPlain(a.body) ? a.body : null;
+    const mode = b ? toVarString(b.mode || "raw") : "none";
+    return {
+      method: toVarString(a.method || "GET").toUpperCase(),
+      url: isPlain(a.url) ? toVarString(a.url.raw ?? "") : toVarString(a.url),
+      headers: pairsOf(a.header),
+      body: {
+        mode: mode === "urlencoded" || mode === "formdata" || mode === "raw" ? mode : "none",
+        raw: b && b.raw !== undefined ? (typeof b.raw === "string" ? b.raw : JSON.stringify(b.raw)) : "",
+        urlencoded: b ? pairsOf(b.urlencoded) : [],
+        formdata: b ? pairsOf(b.formdata) : [],
+      },
+    };
   };
 
   const assertThat = (ok: boolean, negate: boolean, msg: string, negMsg: string) => {
@@ -678,44 +965,37 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
     return host;
   };
 
-  const responseHost = new Host({
-    json: nat(() => parseBody()),
-    text: nat(() => ctx.body),
-    code: ctx.status,
-    status: ctx.statusText,
-    responseTime: ctx.timeMs,
-    headers: new Host({
-      get: nat(([n]) => headerGet(n)),
-      has: nat(([n]) => headerGet(n) !== undefined),
-    }),
-    to: () =>
-      new Host({
-        have: new Host({
-          status: nat(([n]) => {
-            if (typeof n === "number" ? ctx.status !== n : ctx.statusText !== n) throw new ScriptError(`se esperaba el status ${toDisplay(n)} pero fue ${ctx.status} ${ctx.statusText}`);
-            return undefined;
-          }),
-          header: nat(([n]) => {
-            if (headerGet(n) === undefined) throw new ScriptError(`la respuesta no tiene el header '${toDisplay(n)}'`);
-            return undefined;
-          }),
-        }),
-        be: new Host({
-          ok: () => { if (ctx.status < 200 || ctx.status >= 300) throw new ScriptError(`se esperaba un status 2xx pero fue ${ctx.status}`); return undefined; },
-          success: () => { if (ctx.status < 200 || ctx.status >= 300) throw new ScriptError(`se esperaba un status 2xx pero fue ${ctx.status}`); return undefined; },
-          error: () => { if (ctx.status < 400) throw new ScriptError(`se esperaba un status 4xx/5xx pero fue ${ctx.status}`); return undefined; },
-        }),
-      }),
-  });
-
   const log = nat((a) => { res.logs.push(a.map(toDisplay).join(" ")); return undefined; });
 
+  const noResponse = () => {
+    throw new ScriptError("pm.response no existe en el script pre-request (todavía no hay respuesta).");
+  };
   const pm = new Host({
-    response: responseHost,
+    response: () => (response ? responseOf(response) : noResponse()),
+    request: requestHost,
     environment: varApi("environment"),
     globals: varApi("globals"),
     collectionVariables: varApi("collection"),
-    variables: varApi(),
+    variables: varApi("local"),
+    iterationData: new Host({
+      get: nat(([k]) => scopes.data.get(String(k))),
+      has: nat(([k]) => scopes.data.has(String(k))),
+      toObject: nat(() => toObj(scopes.data)),
+      toJSON: nat(() => toObj(scopes.data)),
+    }),
+    sendRequest: nat(([a, cb]) => {
+      if (queue.length >= MAX_SEND) throw new ScriptError(`pm.sendRequest: como mucho ${MAX_SEND} peticiones por script`);
+      queue.push({ args: sendArgs(a), cb });
+      return undefined;
+    }),
+    execution: new Host({
+      skipRequest: nat(() => {
+        if (event !== "prerequest") throw new ScriptError("pm.execution.skipRequest() solo funciona en el script pre-request");
+        res.skip = true;
+        return undefined;
+      }),
+      setNextRequest: nat(([n]) => { res.nextRequest = n === null ? null : toVarString(n); return undefined; }),
+    }),
     expect: nat(([v]) => makeExpect(v)),
     test: nat(([name, fn]) => {
       const title = toDisplay(name);
@@ -727,11 +1007,11 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
       }
       return undefined;
     }),
-    info: new Host({ eventName: "test" }),
+    info: new Host({ eventName: event, requestName: rq.name ?? "", iteration: ctx.iteration ?? 0, iterationCount: ctx.iterationCount ?? 1 }),
   });
 
   const legacy = (kind: "set" | "get" | "clear", scope: ScriptScope) =>
-    nat(([k, v]) => (kind === "set" ? (setVar(k, v, scope), undefined) : kind === "get" ? ctx.vars.get(String(k)) : (unsetVar(k, scope), undefined)));
+    nat(([k, v]) => (kind === "set" ? (setVar(k, v, scope), undefined) : kind === "get" ? scopeMap(scope)?.get(String(k)) : (unsetVar(k, scope), undefined)));
   const postman = new Host({
     setGlobalVariable: legacy("set", "globals"),
     setEnvironmentVariable: legacy("set", "environment"),
@@ -739,7 +1019,10 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
     getEnvironmentVariable: legacy("get", "environment"),
     clearGlobalVariable: legacy("clear", "globals"),
     clearEnvironmentVariable: legacy("clear", "environment"),
-    setNextRequest: nat(() => undefined),
+    clearGlobalVariables: nat(() => { clearScope("globals"); return undefined; }),
+    clearEnvironmentVariables: nat(() => { clearScope("environment"); return undefined; }),
+    getResponseHeader: nat(([n]) => response?.headers.find(([k]) => k.toLowerCase() === String(n).toLowerCase())?.[1]),
+    setNextRequest: nat(([n]) => { res.nextRequest = n === null ? null : toVarString(n); return undefined; }),
   });
 
   const jsonApi = new Host({
@@ -760,10 +1043,17 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
   g("console", new Host({ log, info: log, warn: log, error: log, debug: log }));
   g("JSON", jsonApi);
   g("Math", mathApi);
-  g("responseBody", ctx.body);
-  g("responseCode", new Host({ code: ctx.status, name: ctx.statusText }));
-  g("responseTime", ctx.timeMs);
-  g("responseHeaders", Object.fromEntries(ctx.headers.filter(([k]) => !FORBIDDEN.has(k))));
+  if (response) {
+    g("responseBody", response.body);
+    g("responseCode", new Host({ code: response.status, name: response.statusText }));
+    g("responseTime", response.timeMs);
+    g("responseHeaders", Object.fromEntries(response.headers.filter(([k]) => !FORBIDDEN.has(k))));
+  }
+  // Objetos antiguos de Postman (solo lectura): environment, globals, data, iteration.
+  g("environment", toObj(scopes.environment));
+  g("globals", toObj(scopes.globals));
+  g("data", toObj(scopes.data));
+  g("iteration", ctx.iteration ?? 0);
   g("tests", new Host({}, (k, v) => res.tests.push({ name: k, ok: !!v, error: v ? undefined : "falló" })));
   g("parseInt", nat(([s, r]) => parseInt(String(s), r === undefined ? 10 : num(r))));
   g("parseFloat", nat(([s]) => parseFloat(String(s))));
@@ -1004,7 +1294,7 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
     ast = new Parser(tokenize(source)).program(res.errors);
   } catch (e) {
     res.errors.push(errText(e));
-    return res;
+    return noop;
   }
   const top = new Env(globals, true);
   for (const s of ast) if (s.k === "fundecl") top.declare(s.name, new Closure(s.fn, top), true);
@@ -1020,5 +1310,37 @@ export function runScript(source: string, ctx: ScriptContext): ScriptResult {
       if (steps > MAX_STEPS) break;
     }
   }
-  return res;
+
+  /** pm.sendRequest: se lanzan al acabar el script, una a una, y se llama a su callback (err, res). */
+  const drain = async () => {
+    let sent = 0;
+    while (queue.length) {
+      const q = queue.shift()!;
+      if (++sent > MAX_SEND) {
+        res.errors.push(`pm.sendRequest: como mucho ${MAX_SEND} peticiones por script`);
+        break;
+      }
+      let err: V = null;
+      let r: ScriptResponse | null = null;
+      if (!ctx.sendRequest) err = "pm.sendRequest no está disponible aquí";
+      else {
+        try {
+          r = await ctx.sendRequest(q.args);
+        } catch (e) {
+          err = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+        }
+      }
+      if (q.cb === undefined || q.cb === null) {
+        if (err) res.errors.push(`pm.sendRequest: ${toDisplay(err)}`);
+        continue;
+      }
+      try {
+        callValue(q.cb, [err, r ? responseOf(r) : null]);
+      } catch (e) {
+        if (e instanceof ReturnSignal) continue;
+        res.errors.push(`pm.sendRequest (callback): ${errText(e)}`);
+      }
+    }
+  };
+  return { res, drain };
 }

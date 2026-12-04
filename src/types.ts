@@ -2,6 +2,11 @@ export interface KV {
   key: string;
   value: string;
   enabled: boolean;
+  /**
+   * Solo variables: valor INICIAL (como Postman). `value` es el valor ACTUAL, el que se usa al enviar (si está vacío, se usa el inicial).
+   * El inicial es lo que se comparte con el equipo y se exporta. Sin esto (lo guardado antes), el inicial es igual al actual.
+   */
+  initial?: string;
   /** Solo variables: valor secreto (se muestra oculto; se exporta a Postman como type "secret"). Opcional: lo guardado antes no lo tiene. */
   secret?: boolean;
   /** Solo form-data: "text" (por defecto) o "file" */
@@ -103,15 +108,17 @@ export interface RequestState {
   auth: AuthData;
   body: BodyData;
   settings: Settings;
-  /** Script (post-respuesta). Opcional: borradores antiguos no lo tienen. */
+  /** Script post-respuesta (Tests). Opcional: borradores antiguos no lo tienen. */
   tests?: string;
+  /** Script pre-request: se ejecuta antes de enviar (puede cambiar variables y la petición). */
+  prerequest?: string;
   /** "ws" = WebSocket (method vale "WS"). Ausente = http. */
   kind?: RequestKind;
   ws?: WsConfig;
 }
 
 export type TreeNode =
-  | { type: "folder"; name: string; children: TreeNode[]; /** Id estable (para recordar si está desplegada aunque cambie su posición). */ uid?: string; /** Última modificación (ms), para el merge LWW. */ updatedAt?: number; /** Variables de la colección (solo carpeta raíz). */ variables?: KV[]; /** Colección compartida con un equipo (solo carpeta raíz): código, si la creó esta cuenta y marca de la última versión de la nube. */ team?: { code: string; owner: boolean; seen: number; /** Huella del contenido de la última versión sincronizada (evita subidas innecesarias). */ h?: string }; /** Autorización de la colección o carpeta (la heredan las peticiones con "Inherit"). */ auth?: Partial<AuthData> & { type?: string } }
+  | { type: "folder"; name: string; children: TreeNode[]; /** Id estable (para recordar si está desplegada aunque cambie su posición). */ uid?: string; /** Última modificación (ms), para el merge LWW. */ updatedAt?: number; /** Variables de la colección (solo carpeta raíz). */ variables?: KV[]; /** Colección compartida con un equipo (solo carpeta raíz): código, si la creó esta cuenta y marca de la última versión de la nube. */ team?: { code: string; owner: boolean; seen: number; /** Huella del contenido de la última versión sincronizada (evita subidas innecesarias). */ h?: string }; /** Autorización de la colección o carpeta (la heredan las peticiones con "Inherit"). */ auth?: Partial<AuthData> & { type?: string }; /** Scripts de la colección (solo carpeta raíz): se ejecutan antes que los de cada petición. */ prerequest?: string; tests?: string }
   | {
       type: "request";
       name: string;
@@ -124,6 +131,7 @@ export type TreeNode =
       body: Partial<BodyData> & { mode: string };
       auth: Partial<AuthData> & { type?: string };
       tests?: string;
+      prerequest?: string;
       kind?: RequestKind;
       ws?: WsConfig;
     };
@@ -133,6 +141,9 @@ export type RequestNode = Extract<TreeNode, { type: "request" }>;
 export interface ImportedCollection {
   root: TreeNode;
   variables: KV[];
+  /** Scripts de la colección (Postman: event de la colección). */
+  prerequest?: string;
+  tests?: string;
   /** Entornos con nombre que trae el archivo (subentornos de Insomnia): se importan como perfiles. */
   profiles?: { name: string; vars: KV[] }[];
 }

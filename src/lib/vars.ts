@@ -13,6 +13,7 @@ export function normVars(raw: unknown): KV[] {
     .map((r) => {
       const out: KV = { key: str(r.key), value: str(r.value), enabled: r.enabled !== false };
       if (r.secret === true) out.secret = true;
+      if (typeof r.initial === "string") out.initial = r.initial;
       return out;
     });
 }
@@ -27,8 +28,10 @@ function envValues(doc: Obj): KV[] {
   for (const v of list) {
     const key = str(v.key);
     if (!key) continue;
-    const value = [v.value, v.currentValue, v.initialValue].map(str).find((s) => s !== "") ?? "";
-    const kv: KV = { key, value, enabled: v.enabled !== false && v.disabled !== true };
+    // Postman exporta «value» (el valor inicial); algunas versiones añaden initialValue/currentValue.
+    const initial = [v.initialValue, v.value].map(str).find((s) => s !== "") ?? "";
+    const value = str(v.currentValue) || initial;
+    const kv: KV = { key, value, initial, enabled: v.enabled !== false && v.disabled !== true };
     if (v.type === "secret") kv.secret = true;
     out.push(kv);
   }
@@ -162,7 +165,7 @@ export function resolveVars(globals: KV[], coll: KV[], prof: KV[]): ResolvedVar[
       const prev = map.get(key);
       // Dentro de un mismo ámbito, la última repetida gana (igual que al enviar), sin contarse como «pisada».
       const shadowed = prev ? (prev.scope === scope ? prev.shadowed : [...prev.shadowed, prev.scope]) : [];
-      map.set(key, { key, value: v.value, final: v.value, secret: !!v.secret, scope, shadowed });
+      map.set(key, { key, value: effValue(v), final: effValue(v), secret: !!v.secret, scope, shadowed });
     }
   }
   const values = varMap([...globals, ...coll, ...prof]);
@@ -183,7 +186,7 @@ export function varMap(vars: KV[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const v of vars) {
     const k = normKey(v.key);
-    if (v.enabled && k) map.set(k, v.value);
+    if (v.enabled && k) map.set(k, effValue(v));
   }
   return map;
 }
@@ -234,48 +237,92 @@ export function missingProfileKeys(profile: VarProfile, all: VarProfile[]): stri
   return out;
 }
 
-/** A qué ámbito escribe un script: `pm.environment` → perfil, `pm.globals` → globales, `pm.collectionVariables` → colección, `pm.variables`/antiguas → donde ya exista. */
-export type ScriptScope = "auto" | "environment" | "globals" | "collection";
-export interface ScriptVarChange { key: string; value?: string; scope?: ScriptScope; unset?: boolean }
+/** Ámbito de una escritura de script: `pm.variables` (local, temporal), `pm.environment` (perfil), `pm.globals`, `pm.collectionVariables`. */
+export type ScriptScope = "local" | "environment" | "globals" | "collection";
+export interface ScriptVarChange {
+  key: string;
+  value?: string;
+  scope?: ScriptScope;
+  unset?: boolean;
+  /** pm.<ámbito>.clear(): borra todas las variables de ese ámbito. */
+  clear?: boolean;
+}
 export interface VarLayers { globals: KV[]; coll: KV[] | null; prof: KV[] | null }
 type Layer = keyof VarLayers;
 
 /**
- * Reparte lo que escribió un script entre las tres capas (decide con las variables que había al enviar):
- * - `environment`: perfil activo (si no hay, colección; si no, globales).
- * - `collection`: colección abierta (si no hay, globales).
- * - `globals`: globales.
- * - `auto` (pm.variables): la capa más alta que ya la define (perfil > colección > globales); si no existe, globales.
- * Un borrado en `auto` quita la variable de la capa más alta que la tenga.
+ * Reparte lo que escribió un script entre las capas que se guardan, como Postman:
+ * `pm.environment` → perfil activo, `pm.collectionVariables` → colección, `pm.globals` → globales.
+ * `pm.variables` (local) no se guarda. Si la capa no existe (sin perfil o sin colección), el cambio se descarta.
  */
 export function routeScriptVars(layers: VarLayers, changes: ScriptVarChange[]): Record<Layer, ScriptVarChange[]> {
   const out: Record<Layer, ScriptVarChange[]> = { globals: [], coll: [], prof: [] };
-  const has = (l: KV[] | null, k: string) => !!l?.some((v) => v.key.trim() === k);
   for (const c of changes) {
     const k = c.key.trim();
-    if (!k) continue;
-    const scope = c.scope ?? "auto";
-    let l: Layer;
-    if (scope === "globals") l = "globals";
-    else if (scope === "collection") l = layers.coll ? "coll" : "globals";
-    else if (scope === "environment") l = layers.prof ? "prof" : layers.coll ? "coll" : "globals";
-    else l = has(layers.prof, k) ? "prof" : has(layers.coll, k) ? "coll" : "globals";
-    out[l].push({ ...c, key: k });
+    if (!k && !c.clear) continue;
+    const l: Layer | null = c.scope === "globals" ? "globals" : c.scope === "collection" ? (layers.coll ? "coll" : null) : c.scope === "environment" ? (layers.prof ? "prof" : null) : null;
+    if (l) out[l].push({ ...c, key: k });
   }
   return out;
 }
 
-/** Aplica escrituras y borrados (en orden) a una lista. Al escribir, la variable queda activada. Sin cambios devuelve la misma lista. */
+/**
+ * Aplica escrituras y borrados (en orden) a una lista, como Postman: un script cambia el VALOR ACTUAL; el inicial no se toca
+ * (una variable nueva creada por un script tiene el inicial vacío). Al escribir, la variable queda activada. Sin cambios devuelve la misma lista.
+ */
 export function applyVarChanges(list: KV[], changes: ScriptVarChange[]): KV[] {
   if (!changes.length) return list;
   let next = list;
   for (const c of changes) {
-    const same = (v: KV) => v.key.trim() === c.key;
+    if (c.clear) {
+      next = [];
+      continue;
+    }
+    const same = (v: KV) => normKey(v.key) === c.key;
     if (c.unset) next = next.filter((v) => !same(v));
-    else if (next.some(same)) next = next.map((v) => (same(v) ? { ...v, value: c.value ?? "", enabled: true } : v));
-    else next = [...next, { key: c.key, value: c.value ?? "", enabled: true }];
+    else if (next.some(same)) next = next.map((v) => (same(v) ? { ...v, initial: initialOf(v), value: c.value ?? "", enabled: true } : v));
+    else next = [...next, { key: c.key, value: c.value ?? "", initial: "", enabled: true }];
   }
   return next;
+}
+
+// ───── valor inicial y valor actual (como Postman) ─────
+/** Valor inicial: el que se comparte (equipo, exportar). Lo guardado antes no lo tiene: entonces es igual al actual. */
+export const initialOf = (v: KV): string => v.initial ?? v.value;
+/** Valor que se usa al enviar: el actual; si está vacío, el inicial. */
+export const effValue = (v: KV): string => (v.value !== "" ? v.value : (v.initial ?? ""));
+/** «Persistir»: el valor actual pasa a ser también el inicial. */
+export const persistVars = (list: KV[]): KV[] => list.map((v) => ({ ...v, initial: v.value }));
+/** «Restablecer»: el valor actual vuelve al inicial. */
+export const resetVars = (list: KV[]): KV[] => list.map((v) => ({ ...v, value: initialOf(v), initial: initialOf(v) }));
+/** Lo que se comparte con el equipo o se exporta: solo valores iniciales (el actual es de cada persona). */
+export const sharedVars = (list: KV[]): KV[] => list.map((v) => ({ ...v, value: initialOf(v), initial: initialOf(v) }));
+/**
+ * Variables que llegan del equipo (solo iniciales): se toman tal cual, pero cada persona conserva su valor actual
+ * en las claves que ya tenía y lo había cambiado respecto al inicial.
+ */
+export function mergeShared(local: KV[], incoming: KV[]): KV[] {
+  return incoming.map((v) => {
+    const mine = local.find((l) => normKey(l.key) === normKey(v.key));
+    return mine && mine.value !== initialOf(mine) ? { ...v, initial: initialOf(v), value: mine.value } : v;
+  });
+}
+
+/** Colecciones que llegan del equipo: en cada una (por uid) se conserva el valor actual local de sus variables. */
+export function mergeSharedCollections<T extends { type: string; uid?: string; variables?: KV[] }>(local: T[], incoming: T[]): T[] {
+  return incoming.map((n) => {
+    if (n.type !== "folder" || !n.variables) return n;
+    const mine = local.find((l) => l.type === "folder" && l.uid && l.uid === n.uid);
+    return mine?.variables ? { ...n, variables: mergeShared(mine.variables, n.variables) } : n;
+  });
+}
+
+/** Perfiles que llegan del equipo: se conserva el valor actual local de cada perfil (por id). */
+export function mergeSharedProfiles(local: VarProfile[], incoming: VarProfile[]): VarProfile[] {
+  return incoming.map((p) => {
+    const mine = local.find((l) => l.id === p.id);
+    return mine ? { ...p, vars: mergeShared(mine.vars, p.vars) } : p;
+  });
 }
 
 /** Perfil → entorno de Postman (v2.1), para exportarlo e importarlo en Postman, Caesar u otras herramientas. */
@@ -285,7 +332,7 @@ export function profileToPostmanEnv(p: VarProfile): string {
     name: p.name,
     values: p.vars
       .filter((v) => v.key.trim())
-      .map((v) => ({ key: v.key.trim(), value: v.value, type: v.secret ? "secret" : "default", enabled: v.enabled })),
+      .map((v) => ({ key: v.key.trim(), value: initialOf(v), type: v.secret ? "secret" : "default", enabled: v.enabled })),
     _postman_variable_scope: "environment",
   };
   return JSON.stringify(doc, null, 2);

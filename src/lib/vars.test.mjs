@@ -12,7 +12,7 @@ test("entorno de Postman -> perfil con secret", () => {
     { key: "", value: "no" },
   ] });
   assert.equal(env.kind, "environment");
-  assert.deepEqual(env.vars, [{ key: "host", value: "x", enabled: true }, { key: "tok", value: "s", enabled: false, secret: true }]);
+  assert.deepEqual(env.vars, [{ key: "host", value: "x", initial: "x", enabled: true }, { key: "tok", value: "s", initial: "s", enabled: false, secret: true }]);
   const p = profileFromEnv(env, [{ id: "a", name: "dev", vars: [] }], "id1");
   assert.equal(p.name, "Dev (2)");
   assert.equal(p.id, "id1");
@@ -117,19 +117,22 @@ test("routeScriptVars + applyVarChanges reparten por ámbito", async () => {
   const p = [{ key: "tok", value: "old", enabled: false }];
   const r = routeScriptVars({ globals: g, coll: c, prof: p }, [
     { key: "tok", value: "new", scope: "environment" },
-    { key: "cv", value: "2", scope: "auto" },
-    { key: "nuevo", value: "n", scope: "auto" },
+    { key: "cv", value: "2", scope: "collection" },
+    { key: "loc", value: "n", scope: "local" },
     { key: "x", value: "1", scope: "globals" },
-    { key: "shared", scope: "auto", unset: true },
+    { key: "shared", scope: "globals", unset: true },
   ]);
   assert.deepEqual(r.prof.map((x) => x.key), ["tok"]);
   assert.deepEqual(r.coll.map((x) => x.key), ["cv"]);
-  assert.deepEqual(r.globals.map((x) => x.key), ["nuevo", "x", "shared"]);
-  // al escribir queda activada
-  assert.deepEqual(applyVarChanges(p, r.prof), [{ key: "tok", value: "new", enabled: true }]);
-  assert.deepEqual(applyVarChanges(g, r.globals).map((x) => x.key), ["nuevo", "x"]);
-  // sin perfil activo, environment cae en la colección
-  assert.deepEqual(routeScriptVars({ globals: [], coll: [], prof: null }, [{ key: "a", value: "1", scope: "environment" }]).coll.length, 1);
+  assert.deepEqual(r.globals.map((x) => x.key), ["x", "shared"]);
+  // al escribir queda activada y el valor inicial no cambia (solo el actual), como en Postman
+  assert.deepEqual(applyVarChanges(p, r.prof), [{ key: "tok", value: "new", initial: "old", enabled: true }]);
+  assert.deepEqual(applyVarChanges(g, r.globals), [{ key: "x", value: "1", initial: "", enabled: true }]);
+  // sin perfil activo pm.environment no guarda nada (Postman: "no environment selected")
+  const none = routeScriptVars({ globals: [], coll: [], prof: null }, [{ key: "a", value: "1", scope: "environment" }]);
+  assert.equal(none.coll.length + none.globals.length, 0);
+  // clear vacía el ámbito
+  assert.deepEqual(applyVarChanges(c, [{ key: "", clear: true }]), []);
 });
 
 test("dinámicas, nombres con {{ }} y exportar perfil a Postman", async () => {
@@ -141,7 +144,7 @@ test("dinámicas, nombres con {{ }} y exportar perfil a Postman", async () => {
   assert.equal(normKey(" {{ host }} "), "host");
   assert.equal(substitute("{{host}}", [{ key: "{{host}}", value: "h", enabled: true }]), "h");
   const env = parsePostmanEnv(JSON.parse(profileToPostmanEnv({ id: "p", name: "Dev", vars: [{ key: "a", value: "1", enabled: true, secret: true }, { key: "b", value: "2", enabled: false }] })));
-  assert.deepEqual(env, { kind: "environment", name: "Dev", vars: [{ key: "a", value: "1", enabled: true, secret: true }, { key: "b", value: "2", enabled: false }] });
+  assert.deepEqual(env, { kind: "environment", name: "Dev", vars: [{ key: "a", value: "1", initial: "1", enabled: true, secret: true }, { key: "b", value: "2", initial: "2", enabled: false }] });
 });
 
 test("Insomnia: subentornos -> perfiles y exportar YAML con perfiles", async () => {

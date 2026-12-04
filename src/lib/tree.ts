@@ -268,6 +268,7 @@ export function nodeFromRequest(name: string, req: RequestState, prev?: TreeNode
     body: isGql ? { ...req.body, mode: "graphql" } : { ...req.body },
     auth: { ...req.auth },
     tests: req.tests ?? "",
+    ...(req.prerequest?.trim() ? { prerequest: req.prerequest } : {}),
     ...(req.kind === "ws" ? { kind: "ws" as const, ws: req.ws } : isGql ? { kind: "gql" as const } : {}),
   };
 }
